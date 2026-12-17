@@ -339,15 +339,33 @@ def api_unit_detail(property_id: str, unit_id: str):
 
     lease_data = []
     for lease in leases:
+        lease_members = []
+        for resident in state.sync_service.get_lease_memberships(
+            property_id, lease.remote_id
+        ):
+            rentlive_resident = state.rentlive_client.get_resident(
+                property_id,
+                resident.unit_remote_id,
+                resident.remote_id,
+            )
+            lease_members.append(
+                {
+                    **_serialize_resident(resident),
+                    "synchronized": rentlive_resident is not None,
+                    "synchronization_reason": (
+                        None
+                        if rentlive_resident is not None
+                        else (
+                            "Historical lease member was not upserted "
+                            "into RentLive"
+                        )
+                    ),
+                }
+            )
         lease_data.append(
             {
                 **_serialize_lease(lease),
-                "residents": [
-                    _serialize_resident(resident)
-                    for resident in state.sync_service.get_lease_memberships(
-                        property_id, lease.remote_id
-                    )
-                ],
+                "residents": lease_members,
             }
         )
 

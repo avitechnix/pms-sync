@@ -1,5 +1,6 @@
 from collections import defaultdict
 from dataclasses import fields
+import re
 from typing import Any, cast
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -553,7 +554,10 @@ class SyncService:
             if all(resident == first for resident in group):
                 resolved_memberships.append(first)
             else:
-                issues.append(f"Conflicting lease membership records for {key}")
+                issues.append(
+                    f"Conflicting lease membership records for {key} "
+                    f"on unit {first.unit_remote_id}"
+                )
 
         return resolved_memberships
 
@@ -622,13 +626,51 @@ class SyncService:
         current = set(issues)
         previous = self._active_issues.get(property_id, set())
         for issue in sorted(current - previous):
+            unit_remote_id, resident_remote_id = (
+                self._flagged_issue_identity(issue)
+            )
             self._record_change_entry(
                 run_id,
                 property_id,
                 ChangeEventType.FLAGGED,
+                unit_remote_id=unit_remote_id,
+                resident_remote_id=resident_remote_id,
                 description=issue,
             )
         self._active_issues[property_id] = current
+
+    @staticmethod
+    def _flagged_issue_identity(
+        issue: str,
+    ) -> tuple[str | None, str | None]:
+        resident_unit = re.search(
+            r"Resident (\S+) on unit (\S+)",
+            issue,
+        )
+        if resident_unit:
+            return resident_unit.group(2), resident_unit.group(1)
+
+        resident_key = re.search(
+            r"Conflicting resident records for "
+            r"\('[^']+', '([^']+)', '([^']+)'\)",
+            issue,
+        )
+        if resident_key:
+            return resident_key.group(1), resident_key.group(2)
+
+        membership_key = re.search(
+            r"Conflicting lease membership records for "
+            r"\('[^']+', '[^']+', '([^']+)'\) on unit ([^ ]+)",
+            issue,
+        )
+        if membership_key:
+            return membership_key.group(2), membership_key.group(1)
+
+        unit = re.search(r"^Unit (\S+) has eligible move-ins", issue)
+        if unit:
+            return unit.group(1), None
+
+        return None, None
 
     def get_leases(
         self, property_id: str, unit_remote_id: str | None = None

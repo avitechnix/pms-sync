@@ -1,10 +1,11 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from unittest.mock import Mock, call, patch
 
 from domain.models import (
     ChangeEventType,
     ChangeLogEntry,
     CustomerType,
+    Lease,
     LeaseStatus,
     Property,
     Resident,
@@ -159,7 +160,19 @@ def test_api_unit_detail_returns_unit_leases_and_change_log():
         "P1", "Test", "UTC"
     )
     state.sync_service.get_leases.return_value = []
-    state.change_log_client.get_entries.return_value = []
+    state.change_log_client.get_entries.return_value = [
+        ChangeLogEntry(
+            run_id="run-1",
+            property_id="P1",
+            recorded_at=datetime(
+                2026, 12, 16, 12, 1, tzinfo=timezone.utc
+            ),
+            event_type=ChangeEventType.FLAGGED,
+            unit_remote_id="U1",
+            resident_remote_id="R1",
+            description="Relevant unit flag",
+        )
+    ]
 
     with patch.dict(app.extensions, {"sync_state": state}):
         response = app.test_client().get("/api/units/P1/U1")
@@ -167,6 +180,64 @@ def test_api_unit_detail_returns_unit_leases_and_change_log():
     assert response.status_code == 200
     assert response.get_json()["unit"]["raw_status"] == "O1"
     assert response.get_json()["unit"]["status"] == "Occupied"
+    assert response.get_json()["change_log"][0]["description"] == (
+        "Relevant unit flag"
+    )
+
+
+def test_api_unit_detail_explains_historical_unsynchronized_member():
+    unit = Unit(
+        "U1",
+        "P1",
+        "101",
+        "A",
+        "1x1",
+        "O1",
+        UnitStatus.OCCUPIED,
+    )
+    historical = Resident(
+        remote_id="R1",
+        property_id="P1",
+        unit_remote_id="U1",
+        lease_remote_id="L1",
+        effective_status=LeaseStatus.PAST,
+        move_in_date=date(2026, 10, 1),
+        move_out_date=date(2026, 10, 2),
+        first_name="Historical",
+        last_name="Resident",
+        email=None,
+        phone=None,
+        customer_type=CustomerType.PRIMARY,
+    )
+    lease = Lease(
+        "L1",
+        "P1",
+        "U1",
+        LeaseStatus.PAST,
+        date(2026, 10, 1),
+        date(2026, 10, 2),
+    )
+    state = Mock()
+    state.rentlive_client.get_unit.return_value = unit
+    state.rentlive_client.get_resident.return_value = None
+    state.rentlive_client.list_moved_in.return_value = []
+    state.sync_service.get_property.return_value = Property(
+        "P1", "Test", "UTC"
+    )
+    state.sync_service.get_leases.return_value = [lease]
+    state.sync_service.get_lease_memberships.return_value = [historical]
+    state.change_log_client.get_entries.return_value = []
+
+    with patch.dict(app.extensions, {"sync_state": state}):
+        response = app.test_client().get("/api/units/P1/U1")
+
+    assert response.status_code == 200
+    member = response.get_json()["leases"][0]["residents"][0]
+    assert member["remote_id"] == "R1"
+    assert member["synchronized"] is False
+    assert member["synchronization_reason"] == (
+        "Historical lease member was not upserted into RentLive"
+    )
 
 
 def test_api_resident_detail_returns_workflow_rejection_reason():
@@ -202,7 +273,19 @@ def test_api_resident_detail_returns_workflow_rejection_reason():
             run_id="run-1",
         ),
     ]
-    state.change_log_client.get_entries.return_value = []
+    state.change_log_client.get_entries.return_value = [
+        ChangeLogEntry(
+            run_id="run-1",
+            property_id="P1",
+            recorded_at=datetime(
+                2026, 12, 16, 12, 1, tzinfo=timezone.utc
+            ),
+            event_type=ChangeEventType.FLAGGED,
+            unit_remote_id="U1",
+            resident_remote_id="R1",
+            description="Relevant resident flag",
+        )
+    ]
 
     with patch.dict(app.extensions, {"sync_state": state}):
         response = app.test_client().get(
@@ -213,4 +296,7 @@ def test_api_resident_detail_returns_workflow_rejection_reason():
     assert response.get_json()["moved_in"] is False
     assert response.get_json()["workflow_decisions"]["move_in"]["reason"] == (
         "Resident does not have a move-in date"
+    )
+    assert response.get_json()["change_log"][0]["description"] == (
+        "Relevant resident flag"
     )

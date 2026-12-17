@@ -155,15 +155,23 @@ async function loadUnit() {
             `<div>${escapeHtml(lease.start_date || "No start date")} to ` +
             `${escapeHtml(lease.end_date || "No end date")}</div>` +
             `<div>${lease.residents
-              .map(
-                (resident) =>
-                  `<a href="/residents/${encodeURIComponent(propertyId)}/` +
-                  `${encodeURIComponent(unitId)}/` +
-                  `${encodeURIComponent(resident.remote_id)}">` +
-                  `${escapeHtml(resident.first_name)} ` +
-                  `${escapeHtml(resident.last_name)}</a>` +
-                  ` (${escapeHtml(resident.customer_type)})`
-              )
+              .map((resident) => {
+                const name =
+                  `${resident.first_name} ${resident.last_name}`;
+                const identity = resident.synchronized
+                  ? `<a href="/residents/${encodeURIComponent(propertyId)}/` +
+                    `${encodeURIComponent(unitId)}/` +
+                    `${encodeURIComponent(resident.remote_id)}">` +
+                    `${escapeHtml(name)}</a>`
+                  : `<span>${escapeHtml(name)}</span>`;
+                const reason = resident.synchronized
+                  ? ""
+                  : ` — ${escapeHtml(resident.synchronization_reason)}`;
+                return (
+                  `${identity} (${escapeHtml(resident.customer_type)})` +
+                  reason
+                );
+              })
               .join(", ")}</div>` +
             `</article>`
         )

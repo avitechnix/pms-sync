@@ -341,7 +341,7 @@ def test_resolve_membership_conflicts_flags_conflicting_records():
     assert resolved == []
     assert issues == [
         "Conflicting lease membership records for "
-        "('P1', 'L1', 'R1')"
+        "('P1', 'L1', 'R1') on unit U1"
     ]
 
 
@@ -1126,3 +1126,76 @@ def test_flagged_issue_is_recorded_only_when_it_changes():
 
     entries = change_log.get_entries()
     assert [entry.run_id for entry in entries] == ["run-4", "run-1"]
+
+
+def test_flagged_resident_issue_populates_unit_and_resident():
+    change_log = ChangeLog()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        cast(Any, None),
+    )
+    issue = (
+        "Resident R1 on unit U1 is still moved in under lease L1, "
+        "but is now associated with lease L2"
+    )
+
+    service._record_flagged_issues("P1", [issue], "run-1")
+
+    entry = change_log.get_entries()[0]
+    assert entry.unit_remote_id == "U1"
+    assert entry.resident_remote_id == "R1"
+    assert entry.event_type == ChangeEventType.FLAGGED
+
+
+def test_flagged_unit_issue_populates_unit_only():
+    change_log = ChangeLog()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        cast(Any, None),
+    )
+    issue = (
+        "Unit U1 has eligible move-ins from conflicting leases: "
+        "['L1', 'L2']"
+    )
+
+    service._record_flagged_issues("P1", [issue], "run-1")
+
+    entry = change_log.get_entries()[0]
+    assert entry.unit_remote_id == "U1"
+    assert entry.resident_remote_id is None
+
+
+def test_flagged_conflicting_membership_populates_unit_and_resident():
+    change_log = ChangeLog()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        cast(Any, None),
+    )
+    issue = (
+        "Conflicting lease membership records for "
+        "('P1', 'L1', 'R1') on unit U1"
+    )
+
+    service._record_flagged_issues("P1", [issue], "run-1")
+
+    entry = change_log.get_entries()[0]
+    assert entry.unit_remote_id == "U1"
+    assert entry.resident_remote_id == "R1"
+
+
+def test_property_level_flag_has_no_unit_or_resident():
+    change_log = ChangeLog()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        cast(Any, None),
+    )
+
+    service._record_flagged_issues("P1", ["bad record"], "run-1")
+
+    entry = change_log.get_entries()[0]
+    assert entry.unit_remote_id is None
+    assert entry.resident_remote_id is None
