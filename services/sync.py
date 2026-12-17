@@ -21,7 +21,7 @@ from domain.models import (
 )
 from services.change_log import ChangeLog
 from lakeside.client import LakesideClient
-from rentlive.client import RentLiveClient
+from rentlive.client import RentLiveClient, ResidentNotFoundError
 from services.normalizer import normalize
 from uuid import uuid4
 
@@ -75,7 +75,9 @@ class SyncService:
             snapshot.residents, normalization_issues
         )
         filtered_residents = self._filter_old_past_residents(
-            resolved_residents, self._property_today(snapshot)
+            resolved_residents,
+            self._property_today(snapshot),
+            normalization_issues,
         )
         filtered_residents = self._filter_lease_reassignments(
             snapshot.property.remote_id,
@@ -92,6 +94,7 @@ class SyncService:
             snapshot.leases,
             snapshot.residents,
             run_id,
+            normalization_issues,
         )
 
         count_move_outs = self._process_move_outs(
@@ -301,26 +304,41 @@ class SyncService:
                 )
 
     def _filter_old_past_residents(
-        self, residents: list[Resident], today: date
+        self,
+        residents: list[Resident],
+        today: date,
+        issues: list[str],
     ) -> list[Resident]:
-        """Exclude Past residents moved out more than 14 days before today.
+        """Exclude historical Past residents and flag active access."""
+        filtered_residents: list[Resident] = []
 
-        Args:
-            residents (list[Resident]): The list of residents to filter.
-            today (date): The current date in the property's local timezone for comparison.
-
-        Returns:
-            list[Resident]: A filtered list of residents.
-        """
-        return [
-            resident
-            for resident in residents
-            if not (
+        for resident in residents:
+            if (
                 resident.effective_status == LeaseStatus.PAST
                 and resident.move_out_date is not None
                 and resident.move_out_date < today - timedelta(days=14)
-            )
-        ]
+            ):
+                try:
+                    state = self._rentlive_client.get_resident_state(
+                        resident.property_id,
+                        resident.unit_remote_id,
+                        resident.remote_id,
+                    )
+                except ResidentNotFoundError:
+                    continue
+
+                if state.moved_in:
+                    issues.append(
+                        f"Historical resident {resident.remote_id} "
+                        f"on unit {resident.unit_remote_id} "
+                        "is still moved in"
+                    )
+
+                continue
+
+            filtered_residents.append(resident)
+
+        return filtered_residents
 
     def _upsert_units(
         self, property_id: str, units: list[Unit], run_id: str
@@ -741,7 +759,7 @@ class SyncService:
         residents: list[Resident],
         today: date,
         run_id: str,
-    ) -> None:
+    ) -> int:
         """Processes move-outs for residents."""
         count = 0
 

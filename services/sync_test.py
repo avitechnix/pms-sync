@@ -133,8 +133,10 @@ def test_validate_snapshot_rejects_resident_without_lease_id():
 
 
 def test_filter_old_past_residents_excludes_more_than_14_days_old():
-    service = SyncService(cast(Any, None), cast(Any, None), cast(Any, None))
+    service, _, _, rentlive_client = mock_sync_service()
+    rentlive_client.get_resident_state.return_value = ResidentState()
     today = date(2026, 12, 16)
+    issues: list[str] = []
 
     residents = service._filter_old_past_residents(
         [
@@ -155,16 +157,18 @@ def test_filter_old_past_residents_excludes_more_than_14_days_old():
             ),
         ],
         today,
+        issues,
     )
 
     assert [item.remote_id for item in residents] == [
         "boundary",
         "recent",
     ]
+    assert issues == []
 
 
 def test_filter_old_past_residents_retains_non_past_residents():
-    service = SyncService(cast(Any, None), cast(Any, None), cast(Any, None))
+    service = sync_service()
     today = date(2026, 12, 16)
     current = resident(
         status=LeaseStatus.CURRENT,
@@ -172,7 +176,9 @@ def test_filter_old_past_residents_retains_non_past_residents():
         remote_id="current",
     )
 
-    assert service._filter_old_past_residents([current], today) == [current]
+    assert service._filter_old_past_residents(
+        [current], today, []
+    ) == [current]
 
 
 def test_filter_old_past_residents_retains_past_resident_without_move_out_date():
@@ -184,8 +190,30 @@ def test_filter_old_past_residents_retains_past_resident_without_move_out_date()
     )
 
     assert service._filter_old_past_residents(
-        [past_without_date], date(2026, 12, 16)
+        [past_without_date], date(2026, 12, 16), []
     ) == [past_without_date]
+
+
+def test_filter_old_past_residents_flags_moved_in_historical_resident():
+    service, _, _, rentlive_client = mock_sync_service()
+    rentlive_client.get_resident_state.return_value = ResidentState(
+        moved_in=True
+    )
+    historical = resident(
+        status=LeaseStatus.PAST,
+        move_out_date=date(2026, 12, 1),
+        remote_id="R1",
+    )
+    issues: list[str] = []
+
+    filtered = service._filter_old_past_residents(
+        [historical], date(2026, 12, 16), issues
+    )
+
+    assert filtered == []
+    assert issues == [
+        "Historical resident R1 on unit U1 is still moved in"
+    ]
 
 
 def test_store_leases_and_memberships_preserves_multiple_lease_associations():
@@ -212,7 +240,7 @@ def test_store_leases_and_memberships_preserves_multiple_lease_associations():
     ]
 
     service._store_leases_and_memberships(
-        "P1", leases, residents, "run-1"
+        "P1", leases, residents, "run-1", []
     )
 
     assert service.get_leases("P1", "U1") == leases
@@ -228,10 +256,10 @@ def test_store_leases_and_memberships_isolates_properties():
     lease_p2 = Lease("L1", "P2", "U1", LeaseStatus.CURRENT, None, None)
 
     service._store_leases_and_memberships(
-        "P1", [lease_p1], [], "run-1"
+        "P1", [lease_p1], [], "run-1", []
     )
     service._store_leases_and_memberships(
-        "P2", [lease_p2], [], "run-1"
+        "P2", [lease_p2], [], "run-1", []
     )
 
     assert service.get_leases("P1") == [lease_p1]
@@ -272,6 +300,48 @@ def test_resolve_resident_conflicts_reports_and_removes_conflicts():
     assert resolved == []
     assert issues == [
         "Conflicting resident records for ('P1', 'U1', 'R1')"
+    ]
+
+
+def test_resolve_membership_conflicts_deduplicates_equal_records():
+    service = sync_service()
+    duplicate = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    issues: list[str] = []
+
+    resolved = service._resolve_membership_conflicts(
+        [duplicate, duplicate], issues
+    )
+
+    assert resolved == [duplicate]
+    assert issues == []
+
+
+def test_resolve_membership_conflicts_flags_conflicting_records():
+    service = sync_service()
+    original = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    conflicting = replace(
+        original, effective_status=LeaseStatus.PAST
+    )
+    issues: list[str] = []
+
+    resolved = service._resolve_membership_conflicts(
+        [original, conflicting], issues
+    )
+
+    assert resolved == []
+    assert issues == [
+        "Conflicting lease membership records for "
+        "('P1', 'L1', 'R1')"
     ]
 
 
@@ -473,7 +543,7 @@ def test_run_validates_and_orchestrates_a_happy_snapshot():
     assert sync_run.source == "source.json"
     assert sync_run.generated_at == snapshot.generated_at
     assert sync_run.units_upserted == 1
-    assert sync_run.residents_upserted == 2
+    assert sync_run.residents_upserted == 1
     assert sync_run.move_ins == 0
     assert sync_run.move_outs == 0
     assert sync_run.skipped == 1
@@ -931,13 +1001,13 @@ def test_lease_change_records_only_changed_fields():
     changed = replace(original, status=LeaseStatus.PAST)
 
     service._store_leases_and_memberships(
-        "P1", [original], [], "run-1"
+        "P1", [original], [], "run-1", []
     )
     service._store_leases_and_memberships(
-        "P1", [changed], [], "run-2"
+        "P1", [changed], [], "run-2", []
     )
     service._store_leases_and_memberships(
-        "P1", [changed], [], "run-3"
+        "P1", [changed], [], "run-3", []
     )
 
     entries = change_log.get_entries()
@@ -965,13 +1035,13 @@ def test_membership_change_records_only_changed_fields():
     changed = replace(original, effective_status=LeaseStatus.PAST)
 
     service._store_leases_and_memberships(
-        "P1", [], [original], "run-1"
+        "P1", [], [original], "run-1", []
     )
     service._store_leases_and_memberships(
-        "P1", [], [changed], "run-2"
+        "P1", [], [changed], "run-2", []
     )
     service._store_leases_and_memberships(
-        "P1", [], [changed], "run-3"
+        "P1", [], [changed], "run-3", []
     )
 
     entries = change_log.get_entries()
@@ -1020,10 +1090,10 @@ def test_membership_add_and_remove_include_resident_property_and_unit():
     )
 
     service._store_leases_and_memberships(
-        "P1", [lease], [member], "run-1"
+        "P1", [lease], [member], "run-1", []
     )
     service._store_leases_and_memberships(
-        "P1", [lease], [], "run-2"
+        "P1", [lease], [], "run-2", []
     )
 
     entries = change_log.get_entries()
