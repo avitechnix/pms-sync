@@ -466,7 +466,10 @@ def test_run_validates_and_orchestrates_a_happy_snapshot():
         "P1", [current_resident]
     )
     assert service.get_leases("P1") == snapshot.leases
-    assert service.get_lease_memberships("P1", "L1") == [current_resident]
+    assert service.get_lease_memberships("P1", "L1") == [
+        current_resident,
+        old_past_resident,
+    ]
     assert sync_run.source == "source.json"
     assert sync_run.generated_at == snapshot.generated_at
     assert sync_run.units_upserted == 1
@@ -475,7 +478,7 @@ def test_run_validates_and_orchestrates_a_happy_snapshot():
     assert sync_run.move_outs == 0
     assert sync_run.skipped == 1
     assert sync_run.flagged == 0
-    assert change_log.add_entry.call_count == 4
+    assert change_log.add_entry.call_count == 5
 
 
 def test_run_rejects_invalid_snapshot_before_upserts():
@@ -553,7 +556,7 @@ def test_process_move_ins_records_happy_decision_and_change():
     rentlive_client.list_moved_in.return_value = []
 
     count = service._process_move_ins(
-        "P1", [moving_in], today, "run-1"
+        "P1", [moving_in], today, "run-1", set()
     )
 
     assert count == 1
@@ -591,7 +594,7 @@ def test_process_move_ins_records_ineligible_decision_without_change():
     rentlive_client.list_moved_in.return_value = []
 
     count = service._process_move_ins(
-        "P1", [past_resident], today, "run-1"
+        "P1", [past_resident], today, "run-1", set()
     )
 
     assert count == 0
@@ -623,8 +626,82 @@ def test_process_move_ins_propagates_resident_state_error():
             ],
             date(2026, 12, 16),
             "run-1",
+            set(),
         )
 
+    change_log.add_entry.assert_not_called()
+
+
+def test_conflicting_eligible_move_ins_are_flagged():
+    service, _, _, rentlive_client = mock_sync_service()
+    today = date(2026, 12, 16)
+    first = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+        move_in_date=today,
+    )
+    second = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R2",
+        lease_remote_id="L2",
+        move_in_date=today,
+    )
+    rentlive_client.get_resident_state.return_value = ResidentState()
+    rentlive_client.list_moved_in.return_value = []
+    issues: list[str] = []
+
+    conflicting_units = service._find_conflicting_move_ins(
+        "P1", [first, second], today, issues
+    )
+
+    assert conflicting_units == {"U1"}
+    assert issues == [
+        "Unit U1 has eligible move-ins from conflicting leases: "
+        "['L1', 'L2']"
+    ]
+
+
+def test_conflicting_eligible_move_ins_are_marked_ineligible():
+    service, change_log, _, rentlive_client = mock_sync_service()
+    today = date(2026, 12, 16)
+    first = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+        move_in_date=today,
+    )
+    second = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R2",
+        lease_remote_id="L2",
+        move_in_date=today,
+    )
+    rentlive_client.get_resident_state.return_value = ResidentState()
+    rentlive_client.list_moved_in.return_value = []
+
+    count = service._process_move_ins(
+        "P1", [first, second], today, "run-1", {"U1"}
+    )
+
+    assert count == 0
+    rentlive_client.move_in.assert_not_called()
+    for resident_remote_id in ("R1", "R2"):
+        decision = service.get_workflow_decision(
+            "P1",
+            "U1",
+            resident_remote_id,
+            ChangeEventType.MOVED_IN,
+        )
+        assert decision is not None
+        assert decision.eligible is False
+        assert decision.reason == (
+            "Multiple eligible leases on the same unit"
+        )
     change_log.add_entry.assert_not_called()
 
 

@@ -90,12 +90,7 @@ class SyncService:
         self._store_leases_and_memberships(
             snapshot.property.remote_id,
             snapshot.leases,
-            filtered_residents,
-            run_id,
-        )
-        self._record_flagged_issues(
-            snapshot.property.remote_id,
-            normalization_issues,
+            snapshot.residents,
             run_id,
         )
 
@@ -106,10 +101,24 @@ class SyncService:
             run_id,
         )
 
+        conflicting_units = self._find_conflicting_move_ins(
+            snapshot.property.remote_id,
+            filtered_residents,
+            self._property_today(snapshot),
+            normalization_issues,
+        )
+
         count_move_ins = self._process_move_ins(
             snapshot.property.remote_id,
             filtered_residents,
             self._property_today(snapshot),
+            run_id,
+            conflicting_units,
+        )
+
+        self._record_flagged_issues(
+            snapshot.property.remote_id,
+            normalization_issues,
             run_id,
         )
 
@@ -596,12 +605,53 @@ class SyncService:
             and stored_lease_remote_id == lease_remote_id
         ]
 
+    def _find_conflicting_move_ins(
+        self,
+        property_id: str,
+        residents: list[Resident],
+        today: date,
+        issues: list[str],
+    ) -> set[str]:
+        """Flag units with eligible move-ins from different leases."""
+        eligible_leases: dict[str, set[str]] = defaultdict(set)
+
+        for resident in residents:
+            state = self._rentlive_client.get_resident_state(
+                property_id,
+                resident.unit_remote_id,
+                resident.remote_id,
+            )
+
+            moved_in = self._rentlive_client.list_moved_in(
+                property_id, resident.unit_remote_id
+            )
+
+            eligible, _ = self.can_move_in(resident, state, moved_in, today)
+
+            if eligible:
+                eligible_leases[resident.unit_remote_id].add(
+                    resident.lease_remote_id
+                )
+
+        conflicting_units: set[str] = set()
+
+        for unit_id, lease_ids in eligible_leases.items():
+            if len(lease_ids) > 1:
+                conflicting_units.add(unit_id)
+                issues.append(
+                    f"Unit {unit_id} has eligible move-ins from "
+                    f"conflicting leases: {sorted(lease_ids)}"
+                )
+
+        return conflicting_units
+
     def _process_move_ins(
         self,
         property_id: str,
         residents: list[Resident],
         today: date,
         run_id: str,
+        conflicting_units: set[str],
     ) -> int:
         """Processes move-ins for residents."""
         count = 0
@@ -618,6 +668,10 @@ class SyncService:
             eligible, reason = self.can_move_in(
                 resident, state, moved_in_residents, today
             )
+
+            if eligible and resident.unit_remote_id in conflicting_units:
+                eligible = False
+                reason = "Multiple eligible leases on the same unit"
 
             self._record_workflow_decision(
                 property_id,
