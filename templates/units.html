@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Units{% endblock %}
+{% block content %}
+  <section>
+    <h2>Units</h2>
+    <div id="unit-message" class="message" aria-live="polite"></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Number</th>
+            <th>Building</th>
+            <th>Floorplan</th>
+            <th>RentLive status</th>
+            <th>Raw Lakeside code</th>
+          </tr>
+        </thead>
+        <tbody id="units-table"></tbody>
+      </table>
+    </div>
+  </section>
+  <script>
+    window.PMS_PAGE = "units";
+  </script>
+{% endblock %}

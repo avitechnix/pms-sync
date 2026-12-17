@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Property change log{% endblock %}
+{% block content %}
+  <section id="change-log" data-property-id="{{ property_id }}">
+    <h2>Property change log</h2>
+    <div id="change-log-message" class="message" aria-live="polite"></div>
+    <div id="property-change-log" class="timeline"></div>
+  </section>
+  <script>
+    window.PMS_PAGE = "change-log";
+  </script>
+{% endblock %}

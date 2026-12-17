@@ -72,6 +72,11 @@ represented without losing information.
 The application uses both the in-memory RentLive implementation
 and application-owned storage to support the UI.
 
+The frontend is server-rendered HTML with a small JavaScript layer
+that calls Flask JSON APIs. This keeps the UI lightweight and lets
+the browser use the same server-side state without a separate
+frontend build or API service.
+
 RentLive stores:
 
 - Units
@@ -90,6 +95,13 @@ The separate ChangeLog component stores historical events.
 Lease and membership data is maintained by the synchronization
 service because the provided RentLive contract does not expose
 operations for storing or retrieving leases.
+
+The Flask application owns one shared `ApplicationState` instance.
+It contains the ChangeLog, Lakeside file client, in-memory RentLive
+client, and SyncService. UI run buttons and page APIs use this same
+instance, so runs performed from the UI update the units,
+residents, workflow decisions, change log, and run history visible
+in the pages. Restarting the Flask process resets this state.
 
 ## Change Log
 

@@ -30,3 +30,21 @@ run. The command stops at the first file that cannot be read or whose snapshot
 is invalid, and exits with a nonzero status.
 
 Use `python app.py --help` to see the command-line options.
+
+## Run the web frontend
+
+Start the Flask server from the repository root:
+
+```bash
+python -m flask --app app run
+```
+
+Open `http://127.0.0.1:5000` in a browser. The UI provides:
+
+- Sync run history and buttons for each file in `candidates/data`
+- Unit and resident detail views
+- A property-wide change log
+
+Run buttons use the same in-memory application state as the pages. Keep the
+Flask process running while using the UI; restarting it clears synchronization
+state.

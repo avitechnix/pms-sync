@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Resident detail{% endblock %}
+{% block content %}
+  <section
+    id="resident-detail"
+    data-property-id="{{ property_id }}"
+    data-unit-id="{{ unit_id }}"
+    data-resident-id="{{ resident_id }}"
+  >
+    <h2 id="resident-heading">Resident</h2>
+    <div id="resident-message" class="message" aria-live="polite"></div>
+    <div id="resident-summary"></div>
+    <div id="resident-workflow"></div>
+    <h3>Resident change log</h3>
+    <div id="resident-change-log" class="timeline"></div>
+  </section>
+  <script>
+    window.PMS_PAGE = "resident";
+  </script>
+{% endblock %}

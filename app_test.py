@@ -1,9 +1,21 @@
 from datetime import datetime, timezone
 from unittest.mock import Mock, call, patch
 
-from domain.models import ChangeEventType, ChangeLogEntry, SyncRun
+from domain.models import (
+    ChangeEventType,
+    ChangeLogEntry,
+    CustomerType,
+    LeaseStatus,
+    Property,
+    Resident,
+    ResidentState,
+    SyncRun,
+    Unit,
+    UnitStatus,
+    WorkflowDecision,
+)
 from services.change_log import ChangeLog
-from app import main
+from app import app, main
 
 
 def test_main_prints_changes_and_issue_count(capsys):
@@ -96,3 +108,109 @@ def test_main_runs_multiple_snapshots_in_order(capsys):
     assert "Data file: day1.json" in captured.out
     assert "Data file: day2.json" in captured.out
     assert captured.out.count("Synchronization run") == 2
+
+
+def test_api_runs_returns_run_history():
+    summary = SyncRun(
+        id="run-1",
+        source="candidates/data/day1.json",
+        generated_at=datetime(2026, 12, 16, tzinfo=timezone.utc),
+        ran_at=datetime(2026, 12, 16, 12, 1, tzinfo=timezone.utc),
+        units_upserted=17,
+    )
+    state = Mock()
+    state.sync_service.get_sync_runs.return_value = [summary]
+
+    with patch.dict(app.extensions, {"sync_state": state}):
+        response = app.test_client().get("/api/runs")
+
+    assert response.status_code == 200
+    assert response.get_json()["runs"][0]["id"] == "run-1"
+    assert response.get_json()["runs"][0]["units_upserted"] == 17
+
+
+def test_api_runs_rejects_data_outside_candidate_directory():
+    state = Mock()
+    with patch.dict(app.extensions, {"sync_state": state}):
+        response = app.test_client().post(
+            "/api/runs",
+            json={"data_file": "../other.json"},
+        )
+
+    assert response.status_code == 400
+    assert "candidates/data" in response.get_json()["error"]
+    state.sync_service.run.assert_not_called()
+
+
+def test_api_unit_detail_returns_unit_leases_and_change_log():
+    unit = Unit(
+        "U1",
+        "P1",
+        "101",
+        "A",
+        "1x1",
+        "O1",
+        UnitStatus.OCCUPIED,
+    )
+    state = Mock()
+    state.rentlive_client.get_unit.return_value = unit
+    state.rentlive_client.list_moved_in.return_value = []
+    state.sync_service.get_property.return_value = Property(
+        "P1", "Test", "UTC"
+    )
+    state.sync_service.get_leases.return_value = []
+    state.change_log_client.get_entries.return_value = []
+
+    with patch.dict(app.extensions, {"sync_state": state}):
+        response = app.test_client().get("/api/units/P1/U1")
+
+    assert response.status_code == 200
+    assert response.get_json()["unit"]["raw_status"] == "O1"
+    assert response.get_json()["unit"]["status"] == "Occupied"
+
+
+def test_api_resident_detail_returns_workflow_rejection_reason():
+    resident = Resident(
+        remote_id="R1",
+        property_id="P1",
+        unit_remote_id="U1",
+        lease_remote_id="L1",
+        effective_status=LeaseStatus.CURRENT,
+        move_in_date=None,
+        move_out_date=None,
+        first_name="Alice",
+        last_name="Nguyen",
+        email="alice@example.com",
+        phone="555-0100",
+        customer_type=CustomerType.PRIMARY,
+    )
+    state = Mock()
+    state.rentlive_client.get_resident.return_value = resident
+    state.rentlive_client.get_resident_state.return_value = ResidentState()
+    state.sync_service.get_property.return_value = Property(
+        "P1", "Test", "UTC"
+    )
+    state.sync_service.get_workflow_decision.side_effect = [
+        WorkflowDecision(
+            eligible=False,
+            reason="Resident does not have a move-in date",
+            run_id="run-1",
+        ),
+        WorkflowDecision(
+            eligible=False,
+            reason="Resident has not moved in",
+            run_id="run-1",
+        ),
+    ]
+    state.change_log_client.get_entries.return_value = []
+
+    with patch.dict(app.extensions, {"sync_state": state}):
+        response = app.test_client().get(
+            "/api/residents/P1/U1/R1"
+        )
+
+    assert response.status_code == 200
+    assert response.get_json()["moved_in"] is False
+    assert response.get_json()["workflow_decisions"]["move_in"]["reason"] == (
+        "Resident does not have a move-in date"
+    )

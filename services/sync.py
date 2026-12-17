@@ -1,5 +1,7 @@
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from dataclasses import fields
+from typing import Any, cast
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -10,6 +12,7 @@ from domain.models import (
     LeaseStatus,
     MovedInResident,
     NormalizedSnapshot,
+    Property,
     Resident,
     ResidentState,
     SyncRun,
@@ -39,7 +42,7 @@ class SyncService:
         rentlive_client: RentLiveClient,
     ):
         self._lakeside_client = lakeside_client
-        self._rentlive_client = rentlive_client
+        self._rentlive_client = cast(Any, rentlive_client)
         self._change_log = change_log
         self._workflow_decisions: dict[
             tuple[str, str, str, str], WorkflowDecision
@@ -47,6 +50,8 @@ class SyncService:
         self._leases: dict[tuple[str, str], Lease] = {}
         self._lease_memberships: dict[tuple[str, str, str], Resident] = {}
         self._sync_runs: list[SyncRun] = []
+        self._properties: dict[str, Property] = {}
+        self._active_issues: dict[str, set[str]] = {}
 
     def run(self, source: str) -> SyncRun:
         """Runs the synchronization process.
@@ -62,8 +67,9 @@ class SyncService:
         normalization_issues = []
         snapshot = normalize(snapshot_dict, normalization_issues)
         self._validate_snapshot(snapshot)
+        self._properties[snapshot.property.remote_id] = snapshot.property
 
-        self._upsert_units(snapshot.property.remote_id, snapshot.units)
+        self._upsert_units(snapshot.property.remote_id, snapshot.units, run_id)
 
         resolved_residents = self._resolve_resident_conflicts(
             snapshot.residents, normalization_issues
@@ -71,10 +77,20 @@ class SyncService:
         filtered_residents = self._filter_old_past_residents(
             resolved_residents, self._property_today(snapshot)
         )
-        self._upsert_residents(snapshot.property.remote_id, filtered_residents)
+        self._upsert_residents(
+            snapshot.property.remote_id, filtered_residents, run_id
+        )
 
         self._store_leases_and_memberships(
-            snapshot.property.remote_id, snapshot.leases, filtered_residents
+            snapshot.property.remote_id,
+            snapshot.leases,
+            filtered_residents,
+            run_id,
+        )
+        self._record_flagged_issues(
+            snapshot.property.remote_id,
+            normalization_issues,
+            run_id,
         )
 
         count_move_outs = self._process_move_outs(
@@ -95,7 +111,7 @@ class SyncService:
             id=run_id,
             source=source,
             generated_at=snapshot.generated_at,
-            ran_at=datetime.now(),
+            ran_at=datetime.now(timezone.utc),
             units_upserted=len(snapshot.units),
             residents_upserted=len(snapshot.residents),
             move_ins=count_move_ins,
@@ -291,18 +307,93 @@ class SyncService:
             )
         ]
 
-    def _upsert_units(self, property_id: str, units: list[Unit]) -> None:
+    def _upsert_units(
+        self, property_id: str, units: list[Unit], run_id: str
+    ) -> None:
         """Upserts units to RentLive."""
+        for unit in units:
+            existing = self._rentlive_client.get_unit(
+                property_id, unit.remote_id
+            )
+            if existing is None:
+                self._record_change_entry(
+                    run_id,
+                    property_id,
+                    ChangeEventType.UNIT_CREATED,
+                    unit_remote_id=unit.remote_id,
+                    description=f"Unit {unit.number} created",
+                )
+            elif existing != unit:
+                if existing.status != unit.status:
+                    self._record_change_entry(
+                        run_id,
+                        property_id,
+                        ChangeEventType.UNIT_STATUS_CHANGED,
+                        unit_remote_id=unit.remote_id,
+                        description=(
+                            "Status changed: "
+                            f"{existing.status.value} -> {unit.status.value}; "
+                            f"raw code: {existing.raw_status} -> "
+                            f"{unit.raw_status}"
+                        ),
+                    )
+
+                changed_fields = self._changed_fields(existing, unit)
+                changed_fields.pop("status", None)
+                if existing.status != unit.status:
+                    changed_fields.pop("raw_status", None)
+                if changed_fields:
+                    self._record_change_entry(
+                        run_id,
+                        property_id,
+                        ChangeEventType.UNIT_UPDATED,
+                        unit_remote_id=unit.remote_id,
+                        description=self._describe_changes(changed_fields),
+                    )
+
         self._rentlive_client.upsert_units(property_id, units)
 
     def _upsert_residents(
-        self, property_id: str, residents: list[Resident]
+        self,
+        property_id: str,
+        residents: list[Resident],
+        run_id: str,
     ) -> None:
         """Upserts residents to RentLive."""
+        for resident in residents:
+            existing = self._rentlive_client.get_resident(
+                property_id,
+                resident.unit_remote_id,
+                resident.remote_id,
+            )
+            if existing is None:
+                self._record_change_entry(
+                    run_id,
+                    property_id,
+                    ChangeEventType.RESIDENT_CREATED,
+                    unit_remote_id=resident.unit_remote_id,
+                    resident_remote_id=resident.remote_id,
+                    description="Resident created",
+                )
+            elif existing != resident:
+                changed_fields = self._changed_fields(existing, resident)
+                self._record_change_entry(
+                    run_id,
+                    property_id,
+                    ChangeEventType.RESIDENT_UPDATED,
+                    unit_remote_id=resident.unit_remote_id,
+                    resident_remote_id=resident.remote_id,
+                    description=self._describe_changes(changed_fields),
+                )
+
         self._rentlive_client.upsert_residents(property_id, residents)
 
     def _store_leases_and_memberships(
-        self, property_id: str, leases: list[Lease], residents: list[Resident]
+        self,
+        property_id: str,
+        leases: list[Lease],
+        residents: list[Resident],
+        run_id: str,
     ) -> None:
         """Store application-owned lease and lease-membership read data.
 
@@ -312,6 +403,27 @@ class SyncService:
         on multiple leases without one association overwriting another.
         """
         for lease in leases:
+            existing = self._leases.get((property_id, lease.remote_id))
+            if existing is None:
+                self._record_change_entry(
+                    run_id,
+                    property_id,
+                    ChangeEventType.LEASE_CHANGED,
+                    unit_remote_id=lease.unit_remote_id,
+                    description=f"Lease {lease.remote_id} created",
+                )
+            elif existing != lease:
+                changed_fields = self._changed_fields(existing, lease)
+                self._record_change_entry(
+                    run_id,
+                    property_id,
+                    ChangeEventType.LEASE_CHANGED,
+                    unit_remote_id=lease.unit_remote_id,
+                    description=(
+                        f"Lease {lease.remote_id} changed\n"
+                        f"{self._describe_changes(changed_fields)}"
+                    ),
+                )
             self._leases[(property_id, lease.remote_id)] = lease
 
         for resident in residents:
@@ -320,7 +432,135 @@ class SyncService:
                 resident.lease_remote_id,
                 resident.remote_id,
             )
+            existing = self._lease_memberships.get(membership_key)
+            if existing is None:
+                self._record_change_entry(
+                    run_id,
+                    property_id,
+                    ChangeEventType.LEASE_CHANGED,
+                    unit_remote_id=resident.unit_remote_id,
+                    resident_remote_id=resident.remote_id,
+                    description=self._describe_membership(
+                        "added", property_id, resident
+                    ),
+                )
+            elif existing != resident:
+                changed_fields = self._changed_fields(existing, resident)
+                self._record_change_entry(
+                    run_id,
+                    property_id,
+                    ChangeEventType.LEASE_CHANGED,
+                    unit_remote_id=resident.unit_remote_id,
+                    resident_remote_id=resident.remote_id,
+                    description=self._describe_membership(
+                        "changed",
+                        property_id,
+                        resident,
+                        changed_fields,
+                    ),
+                )
             self._lease_memberships[membership_key] = resident
+
+        current_membership_keys = {
+            (
+                property_id,
+                resident.lease_remote_id,
+                resident.remote_id,
+            )
+            for resident in residents
+        }
+        current_lease_ids = {lease.remote_id for lease in leases}
+        for membership_key, previous in list(self._lease_memberships.items()):
+            stored_property_id, lease_id, _ = membership_key
+            if (
+                stored_property_id == property_id
+                and lease_id in current_lease_ids
+                and membership_key not in current_membership_keys
+            ):
+                self._record_change_entry(
+                    run_id,
+                    property_id,
+                    ChangeEventType.LEASE_CHANGED,
+                    unit_remote_id=previous.unit_remote_id,
+                    resident_remote_id=previous.remote_id,
+                    description=self._describe_membership(
+                        "removed", property_id, previous
+                    ),
+                )
+                del self._lease_memberships[membership_key]
+
+    def _describe_membership(
+        self,
+        action: str,
+        property_id: str,
+        resident: Resident,
+        changed_fields: dict[str, tuple] | None = None,
+    ) -> str:
+        property_model = self._properties.get(property_id)
+        property_name = property_model.name if property_model else property_id
+        unit_number = resident.unit_remote_id
+        get_unit = getattr(self._rentlive_client, "get_unit", None)
+        if get_unit:
+            unit = get_unit(property_id, resident.unit_remote_id)
+            if unit:
+                unit_number = unit.number
+
+        lines = [
+            f"Lease {resident.lease_remote_id} membership {action}",
+            f"Resident: {resident.first_name} {resident.last_name}",
+            f"Property: {property_name}",
+            f"Unit: {unit_number}",
+        ]
+        if changed_fields:
+            lines.append(self._describe_changes(changed_fields))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _changed_fields(old: object, new: object) -> dict[str, tuple]:
+        changes = {}
+        for field in fields(old):
+            old_value = getattr(old, field.name)
+            new_value = getattr(new, field.name)
+            if old_value != new_value:
+                changes[field.name] = (old_value, new_value)
+        return changes
+
+    @staticmethod
+    def _describe_changes(changes: dict[str, tuple]) -> str:
+        descriptions = []
+        for name, (old, new) in changes.items():
+            descriptions.append(
+                f"{name}: {SyncService._display_value(old)} -> "
+                f"{SyncService._display_value(new)}"
+            )
+        return ", ".join(descriptions)
+
+    @staticmethod
+    def _display_value(value: object) -> str:
+        if hasattr(value, "value"):
+            return str(value.value)
+        if hasattr(value, "isoformat"):
+            return str(value.isoformat())
+        if value is None:
+            return "None"
+        return str(value)
+
+    def _record_flagged_issues(
+        self,
+        property_id: str,
+        issues: list[str],
+        run_id: str,
+    ) -> None:
+        current = set(issues)
+        previous = self._active_issues.get(property_id, set())
+        for issue in sorted(current - previous):
+            self._record_change_entry(
+                run_id,
+                property_id,
+                ChangeEventType.FLAGGED,
+                description=issue,
+            )
+        self._active_issues[property_id] = current
 
     def get_leases(
         self, property_id: str, unit_remote_id: str | None = None
@@ -475,9 +715,9 @@ class SyncService:
         self, residents: list[Resident], issues: list[str]
     ) -> list[Resident]:
         """Deduplicate residents and flag conflicting records."""
-        grouped_residents: dict[
-            tuple[str, str, str], list[Resident]
-        ] = defaultdict(list)
+        grouped_residents: dict[tuple[str, str, str], list[Resident]] = (
+            defaultdict(list)
+        )
 
         resolved_residents: list[Resident] = []
 
@@ -520,17 +760,70 @@ class SyncService:
         reason: str | None = None,
     ) -> None:
         """Records a change in the workflow for a resident."""
+        property_model = self._properties.get(property_id)
+        unit = self._rentlive_client.get_unit(
+            property_id, resident.unit_remote_id
+        )
+        property_name = property_model.name if property_model else property_id
+        unit_number = unit.number if unit else resident.unit_remote_id
+
+        if action == ChangeEventType.MOVED_IN:
+            action_text = "moved in"
+        elif action == ChangeEventType.MOVED_OUT:
+            action_text = "moved out"
+        else:
+            description = reason
+            action_text = None
+
+        if action_text:
+            description = (
+                f"Resident: {resident.first_name} {resident.last_name}\n"
+                f"Property: {property_name}\n"
+                f"Unit: {unit_number}\n"
+                f"Action: {action_text}"
+            )
+
+        self._record_change_entry(
+            run_id=run_id,
+            property_id=property_id,
+            event_type=action,
+            unit_remote_id=resident.unit_remote_id,
+            resident_remote_id=resident.remote_id,
+            description=description,
+        )
+
+    def _record_change_entry(
+        self,
+        run_id: str,
+        property_id: str,
+        event_type: ChangeEventType,
+        unit_remote_id: str | None = None,
+        resident_remote_id: str | None = None,
+        description: str | None = None,
+    ) -> None:
         entry = ChangeLogEntry(
             run_id=run_id,
             property_id=property_id,
-            resident_remote_id=resident.remote_id,
-            unit_remote_id=resident.unit_remote_id,
-            event_type=action,
-            description=reason,
-            recorded_at=datetime.now(),
+            resident_remote_id=resident_remote_id,
+            unit_remote_id=unit_remote_id,
+            event_type=event_type,
+            description=description,
+            recorded_at=datetime.now(timezone.utc),
         )
         self._change_log.add_entry(entry)
 
     def _finalize_run(self, sync_run: SyncRun) -> None:
         """Store the completed synchronization run."""
         self._sync_runs.append(sync_run)
+
+    def get_sync_runs(self) -> list[SyncRun]:
+        """Return synchronization runs newest first."""
+        return list(reversed(self._sync_runs))
+
+    def get_property(self, property_id: str) -> Property | None:
+        """Return a normalized property by remote ID."""
+        return self._properties.get(property_id)
+
+    def get_properties(self) -> list[Property]:
+        """Return normalized properties."""
+        return list(self._properties.values())

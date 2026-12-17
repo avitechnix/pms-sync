@@ -20,6 +20,7 @@ from domain.models import (
 )
 from lakeside.client import LakesideClient
 from rentlive.client import RentLiveClient
+from rentlive.in_memory import InMemoryClient
 from services.change_log import ChangeLog
 from services.sync import SyncService
 
@@ -79,6 +80,8 @@ def mock_sync_service() -> tuple[
     change_log = Mock(spec=ChangeLog)
     lakeside_client = Mock(spec=LakesideClient)
     rentlive_client = Mock(spec=RentLiveClient)
+    rentlive_client.get_unit = Mock(return_value=None)
+    rentlive_client.get_resident = Mock(return_value=None)
     service = SyncService(
         change_log,
         lakeside_client,
@@ -186,7 +189,9 @@ def test_filter_old_past_residents_retains_past_resident_without_move_out_date()
 
 
 def test_store_leases_and_memberships_preserves_multiple_lease_associations():
-    service = SyncService(cast(Any, None), cast(Any, None), cast(Any, None))
+    service = SyncService(
+        ChangeLog(), cast(Any, None), cast(Any, None)
+    )
     leases = [
         Lease("L1", "P1", "U1", LeaseStatus.CURRENT, None, None),
         Lease("L2", "P1", "U1", LeaseStatus.FUTURE, None, None),
@@ -206,7 +211,9 @@ def test_store_leases_and_memberships_preserves_multiple_lease_associations():
         ),
     ]
 
-    service._store_leases_and_memberships("P1", leases, residents)
+    service._store_leases_and_memberships(
+        "P1", leases, residents, "run-1"
+    )
 
     assert service.get_leases("P1", "U1") == leases
     assert service.get_lease_memberships("P1", "L1") == [residents[0]]
@@ -214,12 +221,18 @@ def test_store_leases_and_memberships_preserves_multiple_lease_associations():
 
 
 def test_store_leases_and_memberships_isolates_properties():
-    service = SyncService(cast(Any, None), cast(Any, None), cast(Any, None))
+    service = SyncService(
+        ChangeLog(), cast(Any, None), cast(Any, None)
+    )
     lease_p1 = Lease("L1", "P1", "U1", LeaseStatus.CURRENT, None, None)
     lease_p2 = Lease("L1", "P2", "U1", LeaseStatus.CURRENT, None, None)
 
-    service._store_leases_and_memberships("P1", [lease_p1], [])
-    service._store_leases_and_memberships("P2", [lease_p2], [])
+    service._store_leases_and_memberships(
+        "P1", [lease_p1], [], "run-1"
+    )
+    service._store_leases_and_memberships(
+        "P2", [lease_p2], [], "run-1"
+    )
 
     assert service.get_leases("P1") == [lease_p1]
     assert service.get_leases("P2") == [lease_p2]
@@ -304,7 +317,7 @@ def test_run_validates_and_orchestrates_a_happy_snapshot():
     assert sync_run.move_outs == 0
     assert sync_run.skipped == 1
     assert sync_run.flagged == 0
-    assert change_log.add_entry.call_count == 0
+    assert change_log.add_entry.call_count == 4
 
 
 def test_run_rejects_invalid_snapshot_before_upserts():
@@ -327,8 +340,10 @@ def test_upsert_units_and_residents_forward_data():
     service, _, _, rentlive_client = mock_sync_service()
     snapshot = normalized_snapshot()
 
-    service._upsert_units("P1", snapshot.units)
-    service._upsert_residents("P1", snapshot.residents)
+    service._upsert_units("P1", snapshot.units, "run-1")
+    service._upsert_residents(
+        "P1", snapshot.residents, "run-1"
+    )
 
     rentlive_client.upsert_units.assert_called_once_with(
         "P1", snapshot.units
@@ -364,7 +379,7 @@ def test_upsert_helpers_propagate_client_errors(
     )
 
     with pytest.raises(RuntimeError, match="client failed"):
-        getattr(service, helper_name)(*args)
+        getattr(service, helper_name)(*args, "run-1")
 
 
 def test_process_move_ins_records_happy_decision_and_change():
@@ -398,6 +413,12 @@ def test_process_move_ins_records_happy_decision_and_change():
     assert change.unit_remote_id == "U1"
     assert change.resident_remote_id == "R1"
     assert change.event_type == ChangeEventType.MOVED_IN
+    assert change.description == (
+        "Resident: Test Resident\n"
+        "Property: P1\n"
+        "Unit: U1\n"
+        "Action: moved in"
+    )
 
 
 def test_process_move_ins_records_ineligible_decision_without_change():
@@ -477,6 +498,12 @@ def test_process_move_outs_records_happy_decision_and_change():
     change = change_log.add_entry.call_args.args[0]
     assert change.event_type == ChangeEventType.MOVED_OUT
     assert change.resident_remote_id == "R1"
+    assert change.description == (
+        "Resident: Test Resident\n"
+        "Property: P1\n"
+        "Unit: U1\n"
+        "Action: moved out"
+    )
 
 
 def test_process_move_outs_records_ineligible_decision_without_change():
@@ -588,3 +615,209 @@ def test_finalize_run_stores_completed_run():
     service._finalize_run(cast(Any, run))
 
     assert service._sync_runs == [run]
+
+
+def test_same_snapshot_twice_does_not_add_change_log_entries():
+    change_log = ChangeLog()
+    lakeside_client = Mock(spec=LakesideClient)
+    lakeside_client.fetch_snapshot.return_value = {"source": "raw"}
+    service = SyncService(
+        change_log,
+        lakeside_client,
+        InMemoryClient(),
+    )
+    snapshot = normalized_snapshot()
+
+    with patch("services.sync.normalize", return_value=snapshot):
+        service.run("source.json")
+        first_entries = change_log.get_entries()
+        service.run("source.json")
+
+    assert len(first_entries) == 4
+    assert change_log.get_entries() == first_entries
+
+
+def test_raw_unit_code_change_is_recorded_without_status_change():
+    change_log = ChangeLog()
+    rentlive_client = InMemoryClient()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        rentlive_client,
+    )
+    original = normalized_snapshot().units[0]
+    changed = replace(original, raw_status="V1")
+
+    service._upsert_units("P1", [original], "run-1")
+    service._upsert_units("P1", [changed], "run-2")
+    service._upsert_units("P1", [changed], "run-3")
+
+    entries = change_log.get_entries()
+    assert [entry.event_type for entry in entries] == [
+        ChangeEventType.UNIT_UPDATED,
+        ChangeEventType.UNIT_CREATED,
+    ]
+    assert "raw_status" in entries[0].description
+
+
+def test_resident_update_records_only_changed_fields():
+    change_log = ChangeLog()
+    rentlive_client = InMemoryClient()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        rentlive_client,
+    )
+    original = normalized_snapshot().residents[0]
+    changed = replace(original, email="updated@example.com")
+
+    service._upsert_residents("P1", [original], "run-1")
+    service._upsert_residents("P1", [changed], "run-2")
+    service._upsert_residents("P1", [changed], "run-3")
+
+    entries = change_log.get_entries()
+    assert [entry.event_type for entry in entries] == [
+        ChangeEventType.RESIDENT_UPDATED,
+        ChangeEventType.RESIDENT_CREATED,
+    ]
+    assert "email" in entries[0].description
+
+
+def test_lease_change_records_only_changed_fields():
+    change_log = ChangeLog()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        cast(Any, None),
+    )
+    original = Lease(
+        "L1", "P1", "U1", LeaseStatus.CURRENT, None, None
+    )
+    changed = replace(original, status=LeaseStatus.PAST)
+
+    service._store_leases_and_memberships(
+        "P1", [original], [], "run-1"
+    )
+    service._store_leases_and_memberships(
+        "P1", [changed], [], "run-2"
+    )
+    service._store_leases_and_memberships(
+        "P1", [changed], [], "run-3"
+    )
+
+    entries = change_log.get_entries()
+    assert [entry.event_type for entry in entries] == [
+        ChangeEventType.LEASE_CHANGED,
+        ChangeEventType.LEASE_CHANGED,
+    ]
+    assert entries[0].description == (
+        "Lease L1 changed\nstatus: Current -> Past"
+    )
+
+
+def test_membership_change_records_only_changed_fields():
+    change_log = ChangeLog()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        cast(Any, None),
+    )
+    original = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+    )
+    changed = replace(original, effective_status=LeaseStatus.PAST)
+
+    service._store_leases_and_memberships(
+        "P1", [], [original], "run-1"
+    )
+    service._store_leases_and_memberships(
+        "P1", [], [changed], "run-2"
+    )
+    service._store_leases_and_memberships(
+        "P1", [], [changed], "run-3"
+    )
+
+    entries = change_log.get_entries()
+    assert [entry.event_type for entry in entries] == [
+        ChangeEventType.LEASE_CHANGED,
+        ChangeEventType.LEASE_CHANGED,
+    ]
+    assert entries[0].description == (
+        "Lease L1 membership changed\n"
+        "Resident: Test Resident\n"
+        "Property: P1\n"
+        "Unit: U1\n"
+        "effective_status: Current -> Past"
+    )
+
+
+def test_membership_add_and_remove_include_resident_property_and_unit():
+    change_log = ChangeLog()
+    rentlive_client = Mock(spec=RentLiveClient)
+    rentlive_client.get_unit = Mock(
+        return_value=Unit(
+            "U1",
+            "P1",
+            "123",
+            "A",
+            "1x1",
+            "O1",
+            UnitStatus.OCCUPIED,
+        )
+    )
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        rentlive_client,
+    )
+    service._properties["P1"] = Property(
+        "P1", "Harbor View Apartments", "UTC"
+    )
+    lease = Lease(
+        "L1", "P1", "U1", LeaseStatus.CURRENT, None, None
+    )
+    member = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+    )
+
+    service._store_leases_and_memberships(
+        "P1", [lease], [member], "run-1"
+    )
+    service._store_leases_and_memberships(
+        "P1", [lease], [], "run-2"
+    )
+
+    entries = change_log.get_entries()
+    assert entries[0].description == (
+        "Lease L1 membership removed\n"
+        "Resident: Test Resident\n"
+        "Property: Harbor View Apartments\n"
+        "Unit: 123"
+    )
+    assert entries[1].description == (
+        "Lease L1 membership added\n"
+        "Resident: Test Resident\n"
+        "Property: Harbor View Apartments\n"
+        "Unit: 123"
+    )
+
+
+def test_flagged_issue_is_recorded_only_when_it_changes():
+    change_log = ChangeLog()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        cast(Any, None),
+    )
+
+    service._record_flagged_issues("P1", ["bad record"], "run-1")
+    service._record_flagged_issues("P1", ["bad record"], "run-2")
+    service._record_flagged_issues("P1", [], "run-3")
+    service._record_flagged_issues("P1", ["bad record"], "run-4")
+
+    entries = change_log.get_entries()
+    assert [entry.run_id for entry in entries] == ["run-4", "run-1"]

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Unit detail{% endblock %}
+{% block content %}
+  <section
+    id="unit-detail"
+    data-property-id="{{ property_id }}"
+    data-unit-id="{{ unit_id }}"
+  >
+    <h2 id="unit-heading">Unit</h2>
+    <div id="unit-message" class="message" aria-live="polite"></div>
+    <div id="unit-summary"></div>
+
+    <h3>Leases and people</h3>
+    <div id="unit-leases"></div>
+
+    <h3>Moved in right now</h3>
+    <div id="unit-moved-in"></div>
+
+    <h3>Unit change log</h3>
+    <div id="unit-change-log" class="timeline"></div>
+  </section>
+  <script>
+    window.PMS_PAGE = "unit";
+  </script>
+{% endblock %}

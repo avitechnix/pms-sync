@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Sync runs{% endblock %}
+{% block content %}
+  <section>
+    <h2>Sync runs</h2>
+    <p>Start a snapshot run from the candidate data files.</p>
+    <div id="snapshot-buttons" class="button-row"></div>
+    <div id="run-message" class="message" aria-live="polite"></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Snapshot file</th>
+            <th>Generated at</th>
+            <th>Ran at</th>
+            <th>Units</th>
+            <th>Residents</th>
+            <th>Move-ins</th>
+            <th>Move-outs</th>
+            <th>Skipped</th>
+            <th>Flagged</th>
+          </tr>
+        </thead>
+        <tbody id="runs-table"></tbody>
+      </table>
+    </div>
+  </section>
+  <script>
+    window.PMS_PAGE = "runs";
+  </script>
+{% endblock %}

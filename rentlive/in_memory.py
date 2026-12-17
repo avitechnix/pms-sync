@@ -23,6 +23,40 @@ class InMemoryClient(RentLiveClient):
             self._residents[key] = resident
             self._resident_states.setdefault(key, ResidentState())
 
+    def get_unit(
+        self, property_id: str, unit_remote_id: str
+    ) -> Unit | None:
+        return self._units.get((property_id, unit_remote_id))
+
+    def list_units(self, property_id: str | None = None) -> list[Unit]:
+        return [
+            unit
+            for (stored_property_id, _), unit in self._units.items()
+            if property_id is None or stored_property_id == property_id
+        ]
+
+    def get_resident(
+        self,
+        property_id: str,
+        unit_remote_id: str,
+        resident_remote_id: str,
+    ) -> Resident | None:
+        return self._residents.get(
+            (property_id, unit_remote_id, resident_remote_id)
+        )
+
+    def list_residents(
+        self,
+        property_id: str,
+        unit_remote_id: str | None = None,
+    ) -> list[Resident]:
+        return [
+            resident
+            for key, resident in self._residents.items()
+            if key[0] == property_id
+            and (unit_remote_id is None or key[1] == unit_remote_id)
+        ]
+
     def get_resident_state(
         self, property_id: str, unit_remote_id: str, resident_remote_id: str
     ) -> ResidentState:
