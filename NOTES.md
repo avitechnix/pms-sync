@@ -353,6 +353,18 @@ deferred.
 Multiple eligible residents belonging to the same lease are not
 considered a conflict.
 
+### Leases Referencing Nonexistent Units
+
+Lease 9015 references unit 5099, which is not present in the
+property's units collection.
+
+After normalizing units and leases, the normalizer validates
+that each lease references an accepted unit.
+
+Leases referencing unknown or rejected units are flagged and
+excluded, along with their associated residents. This prevents
+automatic move-ins from being triggered for nonexistent units.
+
 ### Workflow Ordering
 
 Move-outs are processed before move-ins.
