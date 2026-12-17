@@ -48,3 +48,11 @@ Open `http://127.0.0.1:5000` in a browser. The UI provides:
 Run buttons use the same in-memory application state as the pages. Keep the
 Flask process running while using the UI; restarting it clears synchronization
 state.
+
+## Run the tests
+
+From the repository root, run the complete test suite with:
+
+```bash
+python -m pytest
+```

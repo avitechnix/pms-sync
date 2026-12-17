@@ -48,9 +48,10 @@ def normalize(
     )
 
     generated_at = _parse_generated_at(meta.get("generated_at"))
-    units = _normalize_units(
-        raw_snapshot.get("units", []), property_id, normalization_issues
+    resolved_units = _resolve_unit_conflicts(
+        raw_snapshot.get("units", []), normalization_issues
     )
+    units = _normalize_units(resolved_units, property_id, normalization_issues)
     resolved_leases = _resolve_lease_conflicts(
         raw_snapshot.get("leases", []), normalization_issues
     )
@@ -179,6 +180,33 @@ def _resolve_lease_conflicts(
             )
 
     return resolved_leases
+
+
+def _resolve_unit_conflicts(
+    raw_units: Any,
+    issues: list[str],
+) -> list[dict]:
+    """Deduplicate identical units and flag conflicting records."""
+    grouped_units: dict[str, list[dict]] = defaultdict(list)
+    resolved_units: list[dict] = []
+
+    for index, raw_unit in enumerate(_records(raw_units, "units")):
+        try:
+            unit = _mapping(raw_unit, f"units[{index}]")
+            unit_id = _required_id(unit.get("id"), f"units[{index}].id")
+            grouped_units[unit_id].append(unit)
+        except NormalizationError as exc:
+            issues.append(str(exc))
+
+    for unit_id, group in grouped_units.items():
+        first = group[0]
+
+        if all(unit == first for unit in group):
+            resolved_units.append(first)
+        else:
+            issues.append(f"Conflicting unit records for {unit_id}")
+
+    return resolved_units
 
 
 def _normalize_residents(

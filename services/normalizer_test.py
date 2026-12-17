@@ -168,6 +168,28 @@ def test_normalize_maps_unit_fields_and_empty_display_fields():
     assert unit.floorplan == ""
 
 
+def test_normalize_accepts_one_identical_duplicate_unit():
+    duplicate = snapshot()["units"][0]
+    result, issues = normalize_with_issues(
+        snapshot(units=[snapshot()["units"][0], duplicate])
+    )
+
+    assert issues == []
+    assert len(result.units) == 1
+    assert result.units[0].remote_id == "5001"
+
+
+def test_normalize_rejects_and_flags_conflicting_duplicate_units():
+    conflicting = snapshot()["units"][0]
+    conflicting["unitNumber"] = "102"
+    result, issues = normalize_with_issues(
+        snapshot(units=[snapshot()["units"][0], conflicting])
+    )
+
+    assert result.units == []
+    assert issues == ["Conflicting unit records for 5001"]
+
+
 def test_normalize_selects_interval_by_id_not_position():
     result, issues = normalize_with_issues(snapshot())
 

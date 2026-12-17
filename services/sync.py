@@ -626,8 +626,8 @@ class SyncService:
         current = set(issues)
         previous = self._active_issues.get(property_id, set())
         for issue in sorted(current - previous):
-            unit_remote_id, resident_remote_id = (
-                self._flagged_issue_identity(issue)
+            unit_remote_id, resident_remote_id = self._flagged_issue_identity(
+                issue
             )
             self._record_change_entry(
                 run_id,
