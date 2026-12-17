@@ -1,3 +1,4 @@
+from dataclasses import replace
 from domain.models import MovedInResident, Resident, ResidentState, Unit
 from rentlive.client import RentLiveClient, ResidentNotFoundError
 
@@ -28,7 +29,7 @@ class InMemoryClient(RentLiveClient):
         key = (property_id, unit_remote_id, resident_remote_id)
         if key not in self._residents:
             raise ResidentNotFoundError(key)
-        return self._resident_states[key]
+        return replace(self._resident_states[key])
 
     def list_moved_in(
         self, property_id: str, unit_remote_id: str

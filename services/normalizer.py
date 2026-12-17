@@ -12,7 +12,6 @@ from domain.models import (
     UnitStatus,
 )
 
-
 UNIT_STATUS_MAPPING = {
     "O1": UnitStatus.OCCUPIED,
     "O2": UnitStatus.OCCUPIED,
@@ -27,7 +26,9 @@ class NormalizationError(ValueError):
     """Raised when a Lakeside record cannot be safely normalized."""
 
 
-def normalize(raw_snapshot: dict[str, Any]) -> NormalizedSnapshot:
+def normalize(
+    raw_snapshot: dict[str, Any], normalization_issues: list[str]
+) -> NormalizedSnapshot:
     """Convert one raw Lakeside snapshot into normalized domain objects."""
     if not isinstance(raw_snapshot, dict):
         raise NormalizationError("Snapshot must be a JSON object")
@@ -46,12 +47,17 @@ def normalize(raw_snapshot: dict[str, Any]) -> NormalizedSnapshot:
     )
 
     generated_at = _parse_generated_at(meta.get("generated_at"))
-    units = _normalize_units(raw_snapshot.get("units", []), property_id)
-    leases = _normalize_leases(raw_snapshot.get("leases", []), property_id)
+    units = _normalize_units(
+        raw_snapshot.get("units", []), property_id, normalization_issues
+    )
+    leases = _normalize_leases(
+        raw_snapshot.get("leases", []), property_id, normalization_issues
+    )
     residents = _normalize_residents(
         raw_snapshot.get("leases", []),
         property_id,
         leases,
+        normalization_issues,
     )
 
     return NormalizedSnapshot(
@@ -63,60 +69,77 @@ def normalize(raw_snapshot: dict[str, Any]) -> NormalizedSnapshot:
     )
 
 
-def _normalize_units(raw_units: Any, property_id: str) -> list[Unit]:
+def _normalize_units(
+    raw_units: Any, property_id: str, normalization_issues: list[str]
+) -> list[Unit]:
     units: list[Unit] = []
     for index, raw_unit in enumerate(_records(raw_units, "units")):
-        unit = _mapping(raw_unit, f"units[{index}]")
-        raw_status = unit.get("unitStatus")
-        if raw_status is not None and not isinstance(raw_status, str):
-            raise NormalizationError(
-                f"units[{index}].unitStatus must be a string or null"
-            )
+        try:
+            unit = _mapping(raw_unit, f"units[{index}]")
+            raw_status = unit.get("unitStatus")
+            if raw_status is not None and not isinstance(raw_status, str):
+                raise NormalizationError(
+                    f"units[{index}].unitStatus must be a string or null"
+                )
 
-        units.append(
-            Unit(
-                remote_id=_required_id(unit.get("id"), f"units[{index}].id"),
-                property_id=property_id,
-                number=_required_text(
-                    unit.get("unitNumber"),
-                    f"units[{index}].unitNumber",
-                ),
-                building=_optional_text(unit.get("buildingName")) or "",
-                floorplan=_optional_text(unit.get("floorplanName")) or "",
-                raw_status=raw_status,
-                status=UNIT_STATUS_MAPPING.get(raw_status or "", UnitStatus.DOWN),
+            units.append(
+                Unit(
+                    remote_id=_required_id(
+                        unit.get("id"), f"units[{index}].id"
+                    ),
+                    property_id=property_id,
+                    number=_required_text(
+                        unit.get("unitNumber"),
+                        f"units[{index}].unitNumber",
+                    ),
+                    building=_optional_text(unit.get("buildingName")) or "",
+                    floorplan=_optional_text(unit.get("floorplanName")) or "",
+                    raw_status=raw_status,
+                    status=UNIT_STATUS_MAPPING.get(
+                        raw_status or "", UnitStatus.DOWN
+                    ),
+                )
             )
-        )
+        except NormalizationError as exc:
+            normalization_issues.append(f"Skipping units[{index}]: {exc}")
     return units
 
 
-def _normalize_leases(raw_leases: Any, property_id: str) -> list[Lease]:
+def _normalize_leases(
+    raw_leases: Any, property_id: str, normalization_issues: list[str]
+) -> list[Lease]:
     leases: list[Lease] = []
     for index, raw_lease in enumerate(_records(raw_leases, "leases")):
-        lease = _mapping(raw_lease, f"leases[{index}]")
-        interval = _select_interval(lease, index)
-        leases.append(
-            Lease(
-                remote_id=_required_id(lease.get("id"), f"leases[{index}].id"),
-                property_id=property_id,
-                unit_remote_id=_required_id(
-                    lease.get("unitId"),
-                    f"leases[{index}].unitId",
-                ),
-                status=_parse_lease_status(
-                    lease.get("leaseIntervalStatus"),
-                    f"leases[{index}].leaseIntervalStatus",
-                ),
-                start_date=_parse_date(
-                    interval.get("startDate"),
-                    f"leases[{index}].startDate",
-                ),
-                end_date=_parse_date(
-                    interval.get("endDate"),
-                    f"leases[{index}].endDate",
-                ),
+        try:
+            lease = _mapping(raw_lease, f"leases[{index}]")
+            interval = _select_interval(lease, index)
+            leases.append(
+                Lease(
+                    remote_id=_required_id(
+                        lease.get("id"), f"leases[{index}].id"
+                    ),
+                    property_id=property_id,
+                    unit_remote_id=_required_id(
+                        lease.get("unitId"),
+                        f"leases[{index}].unitId",
+                    ),
+                    status=_parse_lease_status(
+                        lease.get("leaseIntervalStatus"),
+                        f"leases[{index}].leaseIntervalStatus",
+                    ),
+                    start_date=_parse_date(
+                        interval.get("startDate"),
+                        f"leases[{index}].startDate",
+                    ),
+                    end_date=_parse_date(
+                        interval.get("endDate"),
+                        f"leases[{index}].endDate",
+                    ),
+                )
             )
-        )
+        except NormalizationError as exc:
+            normalization_issues.append(f"Skipping leases[{index}]: {exc}")
+
     return leases
 
 
@@ -124,14 +147,32 @@ def _normalize_residents(
     raw_leases: Any,
     property_id: str,
     leases: list[Lease],
+    normalization_issues: list[str],
 ) -> list[Resident]:
     leases_by_id = {lease.remote_id: lease for lease in leases}
     residents: list[Resident] = []
 
     for lease_index, raw_lease in enumerate(_records(raw_leases, "leases")):
-        lease = _mapping(raw_lease, f"leases[{lease_index}]")
-        lease_id = _required_id(lease.get("id"), f"leases[{lease_index}].id")
-        normalized_lease = leases_by_id[lease_id]
+        try:
+            lease = _mapping(raw_lease, f"leases[{lease_index}]")
+        except NormalizationError as exc:
+            normalization_issues.append(
+                f"Skipping leases[{lease_index}]: {exc}"
+            )
+            continue
+
+        lease_id_value = lease.get("id")
+        if lease_id_value is None or (
+            isinstance(lease_id_value, str)
+            and not lease_id_value.strip()
+        ):
+            continue
+        lease_id = str(lease_id_value)
+
+        normalized_lease = leases_by_id.get(lease_id)
+        if not normalized_lease:
+            continue
+
         customers = _mapping_or_empty(
             lease.get("customers"),
             f"leases[{lease_index}].customers",
@@ -143,51 +184,54 @@ def _normalize_residents(
                 f"leases[{lease_index}].customers.customer",
             )
         ):
-            customer = _mapping(
-                raw_customer,
-                f"leases[{lease_index}].customers.customer[{customer_index}]",
-            )
-            customer_path = (
-                f"leases[{lease_index}].customers.customer[{customer_index}]"
-            )
-            residents.append(
-                Resident(
-                    remote_id=_required_id(
-                        customer.get("id"),
-                        f"{customer_path}.id",
-                    ),
-                    property_id=property_id,
-                    unit_remote_id=normalized_lease.unit_remote_id,
-                    lease_remote_id=normalized_lease.remote_id,
-                    effective_status=_effective_status(
-                        customer.get("leaseCustomerStatus"),
-                        lease.get("leaseIntervalStatus"),
-                        f"{customer_path}.leaseCustomerStatus",
-                    ),
-                    move_in_date=_parse_date(
-                        customer.get("moveInDate"),
-                        f"{customer_path}.moveInDate",
-                    ),
-                    move_out_date=_parse_date(
-                        customer.get("moveOutDate"),
-                        f"{customer_path}.moveOutDate",
-                    ),
-                    first_name=_required_text(
-                        customer.get("firstName"),
-                        f"{customer_path}.firstName",
-                    ),
-                    last_name=_required_text(
-                        customer.get("lastName"),
-                        f"{customer_path}.lastName",
-                    ),
-                    email=_extract_email(customer),
-                    phone=_extract_phone(customer),
-                    customer_type=_parse_customer_type(
-                        customer.get("customerType"),
-                        f"{customer_path}.customerType",
-                    ),
+            try:
+                customer = _mapping(
+                    raw_customer,
+                    f"leases[{lease_index}].customers.customer[{customer_index}]",
                 )
-            )
+                customer_path = f"leases[{lease_index}].customers.customer[{customer_index}]"
+                residents.append(
+                    Resident(
+                        remote_id=_required_id(
+                            customer.get("id"),
+                            f"{customer_path}.id",
+                        ),
+                        property_id=property_id,
+                        unit_remote_id=normalized_lease.unit_remote_id,
+                        lease_remote_id=normalized_lease.remote_id,
+                        effective_status=_effective_status(
+                            customer.get("leaseCustomerStatus"),
+                            lease.get("leaseIntervalStatus"),
+                            f"{customer_path}.leaseCustomerStatus",
+                        ),
+                        move_in_date=_parse_date(
+                            customer.get("moveInDate"),
+                            f"{customer_path}.moveInDate",
+                        ),
+                        move_out_date=_parse_date(
+                            customer.get("moveOutDate"),
+                            f"{customer_path}.moveOutDate",
+                        ),
+                        first_name=_required_text(
+                            customer.get("firstName"),
+                            f"{customer_path}.firstName",
+                        ),
+                        last_name=_required_text(
+                            customer.get("lastName"),
+                            f"{customer_path}.lastName",
+                        ),
+                        email=_extract_email(customer),
+                        phone=_extract_phone(customer),
+                        customer_type=_parse_customer_type(
+                            customer.get("customerType"),
+                            f"{customer_path}.customerType",
+                        ),
+                    )
+                )
+            except NormalizationError as exc:
+                normalization_issues.append(
+                    f"Skipping residents[{customer_index}]: {exc}"
+                )
     return residents
 
 
@@ -215,7 +259,9 @@ def _effective_status(
     lease_status: Any,
     path: str,
 ) -> LeaseStatus:
-    raw_status = customer_status if customer_status not in (None, "") else lease_status
+    raw_status = (
+        customer_status if customer_status not in (None, "") else lease_status
+    )
     status = _parse_lease_status(raw_status, path)
     return LeaseStatus.CURRENT if status == LeaseStatus.NOTICE else status
 
@@ -242,7 +288,9 @@ def _parse_date(value: Any, path: str) -> date | None:
     try:
         return datetime.strptime(value, "%m/%d/%Y").date()
     except ValueError as error:
-        raise NormalizationError(f"Invalid date at {path}: {value!r}") from error
+        raise NormalizationError(
+            f"Invalid date at {path}: {value!r}"
+        ) from error
 
 
 def _parse_lease_status(value: Any, path: str) -> LeaseStatus:
@@ -251,7 +299,9 @@ def _parse_lease_status(value: Any, path: str) -> LeaseStatus:
     try:
         return LeaseStatus(value.strip())
     except ValueError as error:
-        raise NormalizationError(f"Unknown lease status at {path}: {value!r}") from error
+        raise NormalizationError(
+            f"Unknown lease status at {path}: {value!r}"
+        ) from error
 
 
 def _parse_customer_type(value: Any, path: str) -> CustomerType:

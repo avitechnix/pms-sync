@@ -83,9 +83,15 @@ def snapshot(**overrides):
     return value
 
 
-def test_normalize_builds_property_and_parses_timezone_aware_timestamp():
-    result = normalize(snapshot())
+def normalize_with_issues(value):
+    issues: list[str] = []
+    return normalize(value, issues), issues
 
+
+def test_normalize_builds_property_and_parses_timezone_aware_timestamp():
+    result, issues = normalize_with_issues(snapshot())
+
+    assert issues == []
     assert result.property.remote_id == "100"
     assert result.property.name == "Harbor View Apartments"
     assert result.property.timezone == "America/Los_Angeles"
@@ -119,7 +125,7 @@ def test_normalize_maps_unit_status_and_preserves_raw_status(
     raw_status,
     expected_status,
 ):
-    result = normalize(
+    result, issues = normalize_with_issues(
         snapshot(
             units=[
                 {
@@ -133,12 +139,13 @@ def test_normalize_maps_unit_status_and_preserves_raw_status(
         )
     )
 
+    assert issues == []
     assert result.units[0].raw_status == raw_status
     assert result.units[0].status == expected_status
 
 
 def test_normalize_maps_unit_fields_and_empty_display_fields():
-    result = normalize(
+    result, issues = normalize_with_issues(
         snapshot(
             units=[
                 {
@@ -152,6 +159,7 @@ def test_normalize_maps_unit_fields_and_empty_display_fields():
         )
     )
 
+    assert issues == []
     unit = result.units[0]
     assert unit.remote_id == "5001"
     assert unit.property_id == "100"
@@ -161,8 +169,9 @@ def test_normalize_maps_unit_fields_and_empty_display_fields():
 
 
 def test_normalize_selects_interval_by_id_not_position():
-    result = normalize(snapshot())
+    result, issues = normalize_with_issues(snapshot())
 
+    assert issues == []
     normalized_lease = result.leases[0]
     assert normalized_lease.remote_id == "9001"
     assert normalized_lease.property_id == "100"
@@ -173,7 +182,7 @@ def test_normalize_selects_interval_by_id_not_position():
 
 
 def test_normalize_customer_status_overrides_lease_status():
-    result = normalize(
+    result, issues = normalize_with_issues(
         snapshot(
             leases=[
                 lease(
@@ -186,11 +195,12 @@ def test_normalize_customer_status_overrides_lease_status():
         )
     )
 
+    assert issues == []
     assert result.residents[0].effective_status == LeaseStatus.PAST
 
 
 def test_normalize_falls_back_to_lease_status_and_maps_notice_to_current():
-    result = normalize(
+    result, issues = normalize_with_issues(
         snapshot(
             leases=[
                 lease(
@@ -201,12 +211,13 @@ def test_normalize_falls_back_to_lease_status_and_maps_notice_to_current():
         )
     )
 
+    assert issues == []
     assert result.leases[0].status == LeaseStatus.NOTICE
     assert result.residents[0].effective_status == LeaseStatus.CURRENT
 
 
 def test_normalize_supports_singleton_customer_and_case_insensitive_type():
-    result = normalize(
+    result, issues = normalize_with_issues(
         snapshot(
             leases=[
                 lease(
@@ -218,6 +229,7 @@ def test_normalize_supports_singleton_customer_and_case_insensitive_type():
         )
     )
 
+    assert issues == []
     resident = result.residents[0]
     assert resident.remote_id == "3001"
     assert resident.customer_type == CustomerType.CO_APPLICANT
@@ -225,8 +237,9 @@ def test_normalize_supports_singleton_customer_and_case_insensitive_type():
 
 
 def test_normalize_maps_resident_identity_dates_and_contact_details():
-    result = normalize(snapshot())
+    result, issues = normalize_with_issues(snapshot())
 
+    assert issues == []
     resident = result.residents[0]
     assert resident.remote_id == "3001"
     assert resident.property_id == "100"
@@ -241,7 +254,7 @@ def test_normalize_maps_resident_identity_dates_and_contact_details():
 
 
 def test_normalize_supports_address_lists_and_direct_phone_number():
-    result = normalize(
+    result, issues = normalize_with_issues(
         snapshot(
             leases=[
                 lease(
@@ -264,12 +277,13 @@ def test_normalize_supports_address_lists_and_direct_phone_number():
         )
     )
 
+    assert issues == []
     assert result.residents[0].email == "first@example.com"
     assert result.residents[0].phone == "555-0111"
 
 
 def test_normalize_allows_missing_optional_dates_and_contacts():
-    result = normalize(
+    result, issues = normalize_with_issues(
         snapshot(
             leases=[
                 lease(
@@ -288,6 +302,7 @@ def test_normalize_allows_missing_optional_dates_and_contacts():
         )
     )
 
+    assert issues == []
     resident = result.residents[0]
     assert resident.move_in_date is None
     assert resident.move_out_date is None
@@ -310,43 +325,53 @@ def test_normalize_rejects_invalid_snapshot_metadata(mutator):
     mutator(value)
 
     with pytest.raises(NormalizationError):
-        normalize(value)
+        normalize(value, [])
 
 
 def test_normalize_rejects_non_object_snapshot():
     with pytest.raises(NormalizationError, match="Snapshot must be a JSON object"):
-        normalize(cast(Any, []))
+        normalize(cast(Any, []), [])
 
 
-def test_normalize_rejects_invalid_unit_status_type():
+def test_normalize_reports_invalid_unit_status_type():
     value = snapshot()
     value["units"][0]["unitStatus"] = 1
 
-    with pytest.raises(NormalizationError, match="unitStatus"):
-        normalize(value)
+    result, issues = normalize_with_issues(value)
+
+    assert result.units == []
+    assert len(issues) == 1
+    assert "unitStatus" in issues[0]
 
 
 @pytest.mark.parametrize(
     "field",
     ["id", "unitId", "leaseIntervalId"],
 )
-def test_normalize_rejects_missing_lease_identity_or_interval_reference(field):
+def test_normalize_reports_missing_lease_identity_or_interval_reference(
+    field,
+):
     value = snapshot()
     if field == "leaseIntervalId":
         value["leases"][0][field] = 99999
     else:
         value["leases"][0][field] = None
 
-    with pytest.raises(NormalizationError):
-        normalize(value)
+    result, issues = normalize_with_issues(value)
+
+    assert result.leases == []
+    assert len(issues) == 1
 
 
-def test_normalize_rejects_missing_unit_id():
+def test_normalize_reports_missing_unit_id():
     value = snapshot()
     value["units"][0]["id"] = None
 
-    with pytest.raises(NormalizationError, match=r"units\[0\].id"):
-        normalize(value)
+    result, issues = normalize_with_issues(value)
+
+    assert result.units == []
+    assert len(issues) == 1
+    assert "units[0].id" in issues[0]
 
 
 @pytest.mark.parametrize(
@@ -356,52 +381,67 @@ def test_normalize_rejects_missing_unit_id():
         ("moveOutDate", "2026-10-18"),
     ],
 )
-def test_normalize_rejects_malformed_resident_dates(field, value):
+def test_normalize_reports_malformed_resident_dates(field, value):
     snapshot_value = snapshot()
     snapshot_value["leases"][0]["customers"]["customer"][0][field] = value
 
-    with pytest.raises(NormalizationError, match="Invalid date"):
-        normalize(snapshot_value)
+    result, issues = normalize_with_issues(snapshot_value)
+
+    assert result.residents == []
+    assert len(issues) == 1
+    assert "Invalid date" in issues[0]
 
 
-def test_normalize_rejects_unknown_lease_status():
+def test_normalize_reports_unknown_lease_status():
     value = snapshot()
     value["leases"][0]["leaseIntervalStatus"] = "Unknown"
 
-    with pytest.raises(NormalizationError, match="Unknown lease status"):
-        normalize(value)
+    result, issues = normalize_with_issues(value)
+
+    assert result.leases == []
+    assert len(issues) == 1
+    assert "Unknown lease status" in issues[0]
 
 
-def test_normalize_rejects_unknown_customer_status():
+def test_normalize_reports_unknown_customer_status():
     value = snapshot()
     value["leases"][0]["customers"]["customer"][0][
         "leaseCustomerStatus"
     ] = "Unknown"
 
-    with pytest.raises(NormalizationError, match="Unknown lease status"):
-        normalize(value)
+    result, issues = normalize_with_issues(value)
+
+    assert result.residents == []
+    assert len(issues) == 1
+    assert "Unknown lease status" in issues[0]
 
 
-def test_normalize_rejects_unknown_customer_type():
+def test_normalize_reports_unknown_customer_type():
     value = snapshot()
     value["leases"][0]["customers"]["customer"][0]["customerType"] = "Visitor"
 
-    with pytest.raises(NormalizationError, match="Unknown customer type"):
-        normalize(value)
+    result, issues = normalize_with_issues(value)
+
+    assert result.residents == []
+    assert len(issues) == 1
+    assert "Unknown customer type" in issues[0]
 
 
-def test_normalize_rejects_missing_lease_unit_id_instead_of_inventing_association():
+def test_normalize_reports_missing_lease_unit_id_instead_of_inventing_association():
     value = snapshot()
     value["leases"][0]["unitId"] = None
 
-    with pytest.raises(NormalizationError, match="unitId is required"):
-        normalize(value)
+    result, issues = normalize_with_issues(value)
+
+    assert result.leases == []
+    assert len(issues) == 1
+    assert "unitId is required" in issues[0]
 
 
 def test_normalize_does_not_mutate_raw_snapshot():
     value = snapshot()
     original = deepcopy(value)
 
-    normalize(value)
+    normalize(value, [])
 
     assert value == original

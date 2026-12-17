@@ -1,19 +1,26 @@
 from datetime import date, datetime, timezone
 from dataclasses import replace
 from typing import Any, cast
+from unittest.mock import Mock, patch
 
 import pytest
 
 from domain.models import (
+    ChangeEventType,
     CustomerType,
     Lease,
     LeaseStatus,
     NormalizedSnapshot,
     Property,
     Resident,
+    ResidentState,
+    SyncRun,
     Unit,
     UnitStatus,
 )
+from lakeside.client import LakesideClient
+from rentlive.client import RentLiveClient
+from services.change_log import ChangeLog
 from services.sync import SyncService
 
 
@@ -23,6 +30,8 @@ def resident(
     move_out_date: date | None,
     remote_id: str,
     lease_remote_id: str = "L1",
+    move_in_date: date | None = None,
+    customer_type: CustomerType = CustomerType.PRIMARY,
 ) -> Resident:
     return Resident(
         remote_id=remote_id,
@@ -30,13 +39,13 @@ def resident(
         unit_remote_id="U1",
         lease_remote_id=lease_remote_id,
         effective_status=status,
-        move_in_date=None,
+        move_in_date=move_in_date,
         move_out_date=move_out_date,
         first_name="Test",
         last_name="Resident",
         email=None,
         phone=None,
-        customer_type=CustomerType.PRIMARY,
+        customer_type=customer_type,
     )
 
 
@@ -62,6 +71,20 @@ def normalized_snapshot(**overrides) -> NormalizedSnapshot:
 
 def sync_service() -> SyncService:
     return SyncService(cast(Any, None), cast(Any, None), cast(Any, None))
+
+
+def mock_sync_service() -> tuple[
+    SyncService, Mock, Mock, Mock
+]:
+    change_log = Mock(spec=ChangeLog)
+    lakeside_client = Mock(spec=LakesideClient)
+    rentlive_client = Mock(spec=RentLiveClient)
+    service = SyncService(
+        change_log,
+        lakeside_client,
+        rentlive_client,
+    )
+    return service, change_log, lakeside_client, rentlive_client
 
 
 def test_validate_snapshot_accepts_valid_normalized_snapshot():
@@ -122,11 +145,19 @@ def test_filter_old_past_residents_excludes_more_than_14_days_old():
                 move_out_date=date(2026, 12, 2),
                 remote_id="boundary",
             ),
+            resident(
+                status=LeaseStatus.PAST,
+                move_out_date=date(2026, 12, 3),
+                remote_id="recent",
+            ),
         ],
         today,
     )
 
-    assert [item.remote_id for item in residents] == ["boundary"]
+    assert [item.remote_id for item in residents] == [
+        "boundary",
+        "recent",
+    ]
 
 
 def test_filter_old_past_residents_retains_non_past_residents():
@@ -192,3 +223,368 @@ def test_store_leases_and_memberships_isolates_properties():
 
     assert service.get_leases("P1") == [lease_p1]
     assert service.get_leases("P2") == [lease_p2]
+
+
+def test_resolve_resident_conflicts_deduplicates_equal_records():
+    service = sync_service()
+    duplicate = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+    )
+    issues: list[str] = []
+
+    resolved = service._resolve_resident_conflicts(
+        [duplicate, duplicate], issues
+    )
+
+    assert resolved == [duplicate]
+    assert issues == []
+
+
+def test_resolve_resident_conflicts_reports_and_removes_conflicts():
+    service = sync_service()
+    first = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+    )
+    conflicting = replace(first, first_name="Different")
+    issues: list[str] = []
+
+    resolved = service._resolve_resident_conflicts(
+        [first, conflicting], issues
+    )
+
+    assert resolved == []
+    assert issues == [
+        "Conflicting resident records for ('P1', 'U1', 'R1')"
+    ]
+
+
+def test_run_validates_and_orchestrates_a_happy_snapshot():
+    service, change_log, lakeside_client, rentlive_client = (
+        mock_sync_service()
+    )
+    current_resident = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+    )
+    old_past_resident = resident(
+        status=LeaseStatus.PAST,
+        move_out_date=date(2026, 12, 1),
+        remote_id="R2",
+    )
+    snapshot = normalized_snapshot(
+        residents=[current_resident, old_past_resident]
+    )
+    lakeside_client.fetch_snapshot.return_value = {"source": "raw"}
+    rentlive_client.get_resident_state.return_value = ResidentState()
+    rentlive_client.list_moved_in.return_value = []
+
+    with patch("services.sync.normalize", return_value=snapshot) as normalize:
+        sync_run = service.run("source.json")
+
+    normalize.assert_called_once_with({"source": "raw"}, [])
+    lakeside_client.fetch_snapshot.assert_called_once_with("source.json")
+    rentlive_client.upsert_units.assert_called_once_with(
+        "P1", snapshot.units
+    )
+    rentlive_client.upsert_residents.assert_called_once_with(
+        "P1", [current_resident]
+    )
+    assert service.get_leases("P1") == snapshot.leases
+    assert service.get_lease_memberships("P1", "L1") == [current_resident]
+    assert sync_run.source == "source.json"
+    assert sync_run.generated_at == snapshot.generated_at
+    assert sync_run.units_upserted == 1
+    assert sync_run.residents_upserted == 2
+    assert sync_run.move_ins == 0
+    assert sync_run.move_outs == 0
+    assert sync_run.skipped == 1
+    assert sync_run.flagged == 0
+    assert change_log.add_entry.call_count == 0
+
+
+def test_run_rejects_invalid_snapshot_before_upserts():
+    service, _, lakeside_client, rentlive_client = mock_sync_service()
+    invalid_snapshot = normalized_snapshot(
+        generated_at=datetime(2026, 12, 16, 12, 0)
+    )
+    lakeside_client.fetch_snapshot.return_value = {"source": "raw"}
+
+    with patch("services.sync.normalize", return_value=invalid_snapshot):
+        with pytest.raises(ValueError, match="timezone-aware"):
+            service.run("source.json")
+
+    lakeside_client.fetch_snapshot.assert_called_once_with("source.json")
+    rentlive_client.upsert_units.assert_not_called()
+    rentlive_client.upsert_residents.assert_not_called()
+
+
+def test_upsert_units_and_residents_forward_data():
+    service, _, _, rentlive_client = mock_sync_service()
+    snapshot = normalized_snapshot()
+
+    service._upsert_units("P1", snapshot.units)
+    service._upsert_residents("P1", snapshot.residents)
+
+    rentlive_client.upsert_units.assert_called_once_with(
+        "P1", snapshot.units
+    )
+    rentlive_client.upsert_residents.assert_called_once_with(
+        "P1", snapshot.residents
+    )
+
+
+@pytest.mark.parametrize(
+    ("helper_name", "client_method", "args"),
+    [
+        (
+            "_upsert_units",
+            "upsert_units",
+            ("P1", normalized_snapshot().units),
+        ),
+        (
+            "_upsert_residents",
+            "upsert_residents",
+            ("P1", normalized_snapshot().residents),
+        ),
+    ],
+)
+def test_upsert_helpers_propagate_client_errors(
+    helper_name,
+    client_method,
+    args,
+):
+    service, _, _, rentlive_client = mock_sync_service()
+    getattr(rentlive_client, client_method).side_effect = RuntimeError(
+        "client failed"
+    )
+
+    with pytest.raises(RuntimeError, match="client failed"):
+        getattr(service, helper_name)(*args)
+
+
+def test_process_move_ins_records_happy_decision_and_change():
+    service, change_log, _, rentlive_client = mock_sync_service()
+    today = date(2026, 12, 16)
+    moving_in = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        move_in_date=today,
+    )
+    rentlive_client.get_resident_state.return_value = ResidentState()
+    rentlive_client.list_moved_in.return_value = []
+
+    count = service._process_move_ins(
+        "P1", [moving_in], today, "run-1"
+    )
+
+    assert count == 1
+    rentlive_client.move_in.assert_called_once_with("P1", "U1", "R1")
+    decision = service.get_workflow_decision(
+        "P1", "U1", "R1", ChangeEventType.MOVED_IN
+    )
+    assert decision is not None
+    assert decision.eligible is True
+    assert decision.reason is None
+    assert decision.run_id == "run-1"
+    change = change_log.add_entry.call_args.args[0]
+    assert change.run_id == "run-1"
+    assert change.property_id == "P1"
+    assert change.unit_remote_id == "U1"
+    assert change.resident_remote_id == "R1"
+    assert change.event_type == ChangeEventType.MOVED_IN
+
+
+def test_process_move_ins_records_ineligible_decision_without_change():
+    service, change_log, _, rentlive_client = mock_sync_service()
+    today = date(2026, 12, 16)
+    past_resident = resident(
+        status=LeaseStatus.PAST,
+        move_out_date=today,
+        remote_id="R1",
+    )
+    rentlive_client.get_resident_state.return_value = ResidentState()
+    rentlive_client.list_moved_in.return_value = []
+
+    count = service._process_move_ins(
+        "P1", [past_resident], today, "run-1"
+    )
+
+    assert count == 0
+    rentlive_client.move_in.assert_not_called()
+    decision = service.get_workflow_decision(
+        "P1", "U1", "R1", ChangeEventType.MOVED_IN
+    )
+    assert decision is not None
+    assert decision.eligible is False
+    assert decision.reason == "Resident is not on a current lease"
+    change_log.add_entry.assert_not_called()
+
+
+def test_process_move_ins_propagates_resident_state_error():
+    service, change_log, _, rentlive_client = mock_sync_service()
+    rentlive_client.get_resident_state.side_effect = RuntimeError(
+        "state unavailable"
+    )
+
+    with pytest.raises(RuntimeError, match="state unavailable"):
+        service._process_move_ins(
+            "P1",
+            [
+                resident(
+                    status=LeaseStatus.CURRENT,
+                    move_out_date=None,
+                    remote_id="R1",
+                )
+            ],
+            date(2026, 12, 16),
+            "run-1",
+        )
+
+    change_log.add_entry.assert_not_called()
+
+
+def test_process_move_outs_records_happy_decision_and_change():
+    service, change_log, _, rentlive_client = mock_sync_service()
+    today = date(2026, 12, 16)
+    moving_out = resident(
+        status=LeaseStatus.PAST,
+        move_out_date=today,
+        remote_id="R1",
+    )
+    rentlive_client.get_resident_state.return_value = ResidentState(
+        moved_in=True
+    )
+
+    count = service._process_move_outs(
+        "P1", [moving_out], today, "run-1"
+    )
+
+    assert count == 1
+    rentlive_client.move_out.assert_called_once_with("P1", "U1", "R1")
+    decision = service.get_workflow_decision(
+        "P1", "U1", "R1", ChangeEventType.MOVED_OUT
+    )
+    assert decision is not None
+    assert decision.eligible is True
+    assert decision.reason is None
+    assert decision.run_id == "run-1"
+    change = change_log.add_entry.call_args.args[0]
+    assert change.event_type == ChangeEventType.MOVED_OUT
+    assert change.resident_remote_id == "R1"
+
+
+def test_process_move_outs_records_ineligible_decision_without_change():
+    service, change_log, _, rentlive_client = mock_sync_service()
+    today = date(2026, 12, 16)
+    resident_not_moved_in = resident(
+        status=LeaseStatus.PAST,
+        move_out_date=today,
+        remote_id="R1",
+    )
+    rentlive_client.get_resident_state.return_value = ResidentState()
+
+    count = service._process_move_outs(
+        "P1", [resident_not_moved_in], today, "run-1"
+    )
+
+    assert count == 0
+    rentlive_client.move_out.assert_not_called()
+    decision = service.get_workflow_decision(
+        "P1", "U1", "R1", ChangeEventType.MOVED_OUT
+    )
+    assert decision is not None
+    assert decision.eligible is False
+    assert decision.reason == "Resident has not moved in"
+    change_log.add_entry.assert_not_called()
+
+
+def test_process_move_outs_propagates_resident_state_error():
+    service, change_log, _, rentlive_client = mock_sync_service()
+    rentlive_client.get_resident_state.side_effect = RuntimeError(
+        "state unavailable"
+    )
+
+    with pytest.raises(RuntimeError, match="state unavailable"):
+        service._process_move_outs(
+            "P1",
+            [
+                resident(
+                    status=LeaseStatus.PAST,
+                    move_out_date=date(2026, 12, 16),
+                    remote_id="R1",
+                )
+            ],
+            date(2026, 12, 16),
+            "run-1",
+        )
+
+    change_log.add_entry.assert_not_called()
+
+
+def test_workflow_decision_is_replaced_and_missing_returns_none():
+    service = sync_service()
+    resident_value = normalized_snapshot().residents[0]
+
+    service._record_workflow_decision(
+        "P1",
+        resident_value,
+        ChangeEventType.MOVED_IN,
+        True,
+        None,
+        "run-1",
+    )
+    service._record_workflow_decision(
+        "P1",
+        resident_value,
+        ChangeEventType.MOVED_IN,
+        False,
+        "Not eligible",
+        "run-2",
+    )
+
+    decision = service.get_workflow_decision(
+        "P1", "U1", "R1", ChangeEventType.MOVED_IN
+    )
+    assert decision is not None
+    assert decision.eligible is False
+    assert decision.reason == "Not eligible"
+    assert decision.run_id == "run-2"
+    assert (
+        service.get_workflow_decision(
+            "P1", "U1", "R1", ChangeEventType.MOVED_OUT
+        )
+        is None
+    )
+
+
+def test_record_change_propagates_change_log_error():
+    service, change_log, _, _ = mock_sync_service()
+    change_log.add_entry.side_effect = RuntimeError("log unavailable")
+
+    with pytest.raises(RuntimeError, match="log unavailable"):
+        service._record_change(
+            "run-1",
+            "P1",
+            normalized_snapshot().residents[0],
+            ChangeEventType.MOVED_IN,
+        )
+
+
+def test_finalize_run_stores_completed_run():
+    service = sync_service()
+    run = SyncRun(
+        id="run-1",
+        source="source.json",
+        generated_at=datetime(2026, 12, 16, tzinfo=timezone.utc),
+        ran_at=datetime(2026, 12, 16, 12, 1, tzinfo=timezone.utc),
+    )
+
+    service._finalize_run(cast(Any, run))
+
+    assert service._sync_runs == [run]

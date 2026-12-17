@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
@@ -22,6 +23,12 @@ from services.normalizer import normalize
 from uuid import uuid4
 
 
+class SnapshotValidationError(ValueError):
+    """Thrown when snapshot validation fails."""
+
+    pass
+
+
 class SyncService:
     """Service responsible for synchronizing data between Lakeside and RentLive."""
 
@@ -39,8 +46,8 @@ class SyncService:
         ] = {}
         self._leases: dict[tuple[str, str], Lease] = {}
         self._lease_memberships: dict[tuple[str, str, str], Resident] = {}
+        self._sync_runs: list[SyncRun] = []
 
-    # TODO(kyleblevy): Complete implementation.
     def run(self, source: str) -> SyncRun:
         """Runs the synchronization process.
 
@@ -51,33 +58,54 @@ class SyncService:
             SyncRun: An object containing details about the synchronization run.
         """
         run_id = str(uuid4())
-        snapshot_dict = self._fetch_snapshot(source)
-        snapshot = self._normalize_snapshot(snapshot_dict)
-        today = self._property_today(snapshot)
+        snapshot_dict = self._lakeside_client.fetch_snapshot(source)
+        normalization_issues = []
+        snapshot = normalize(snapshot_dict, normalization_issues)
+        self._validate_snapshot(snapshot)
 
-        # Logic for upserting units and residents, and handling move-ins and move-outs
-        # would go here, updating counts in the SyncRun object as appropriate.
+        self._upsert_units(snapshot.property.remote_id, snapshot.units)
 
-        return SyncRun(
+        resolved_residents = self._resolve_resident_conflicts(
+            snapshot.residents, normalization_issues
+        )
+        filtered_residents = self._filter_old_past_residents(
+            resolved_residents, self._property_today(snapshot)
+        )
+        self._upsert_residents(snapshot.property.remote_id, filtered_residents)
+
+        self._store_leases_and_memberships(
+            snapshot.property.remote_id, snapshot.leases, filtered_residents
+        )
+
+        count_move_outs = self._process_move_outs(
+            snapshot.property.remote_id,
+            filtered_residents,
+            self._property_today(snapshot),
+            run_id,
+        )
+
+        count_move_ins = self._process_move_ins(
+            snapshot.property.remote_id,
+            filtered_residents,
+            self._property_today(snapshot),
+            run_id,
+        )
+
+        sync_run = SyncRun(
             id=run_id,
             source=source,
             generated_at=snapshot.generated_at,
             ran_at=datetime.now(),
-            units_upserted=0,  # Update with actual count
-            residents_upserted=0,  # Update with actual count
-            move_ins=0,  # Update with actual count
-            move_outs=0,  # Update with actual count
-            skipped=0,  # Update with actual count
-            flagged=0,  # Update with actual count
+            units_upserted=len(snapshot.units),
+            residents_upserted=len(snapshot.residents),
+            move_ins=count_move_ins,
+            move_outs=count_move_outs,
+            skipped=len(resolved_residents) - len(filtered_residents),
+            flagged=len(normalization_issues),
         )
+        self._finalize_run(sync_run)
 
-    def _fetch_snapshot(self, source: str) -> dict:
-        """Fetches a snapshot from Lakeside."""
-        return self._lakeside_client.fetch_snapshot(source)
-
-    def _normalize_snapshot(self, snapshot: dict) -> NormalizedSnapshot:
-        """Normalizes the snapshot data."""
-        return normalize(snapshot)
+        return sync_run
 
     def _property_today(self, snapshot: NormalizedSnapshot) -> date:
         """Return the snapshot timestamp's date in the property's timezone."""
@@ -176,58 +204,68 @@ class SyncService:
     def _validate_snapshot(self, snapshot: NormalizedSnapshot) -> None:
         """Validate normalized identity, timestamp, timezone, and associations."""
         if not isinstance(snapshot, NormalizedSnapshot):
-            raise ValueError("snapshot must be a NormalizedSnapshot")
+            raise SnapshotValidationError(
+                "snapshot must be a NormalizedSnapshot"
+            )
 
         property_id = snapshot.property.remote_id
         if not property_id:
-            raise ValueError("snapshot property must have a remote ID")
+            raise SnapshotValidationError(
+                "snapshot property must have a remote ID"
+            )
         if not snapshot.property.name:
-            raise ValueError("snapshot property must have a name")
+            raise SnapshotValidationError("snapshot property must have a name")
         if not snapshot.property.timezone:
-            raise ValueError("snapshot property must have a timezone")
+            raise SnapshotValidationError(
+                "snapshot property must have a timezone"
+            )
 
         if (
             snapshot.generated_at.tzinfo is None
             or snapshot.generated_at.utcoffset() is None
         ):
-            raise ValueError("snapshot generated_at must be timezone-aware")
+            raise SnapshotValidationError(
+                "snapshot generated_at must be timezone-aware"
+            )
         try:
             ZoneInfo(snapshot.property.timezone)
         except ZoneInfoNotFoundError as error:
-            raise ValueError(
+            raise SnapshotValidationError(
                 f"unknown property timezone: {snapshot.property.timezone}"
             ) from error
 
         for unit in snapshot.units:
             if not unit.remote_id:
-                raise ValueError("unit must have a remote ID")
+                raise SnapshotValidationError("unit must have a remote ID")
             if unit.property_id != property_id:
-                raise ValueError(
+                raise SnapshotValidationError(
                     f"unit {unit.remote_id} belongs to another property"
                 )
 
         for lease in snapshot.leases:
             if not lease.remote_id:
-                raise ValueError("lease must have a remote ID")
+                raise SnapshotValidationError("lease must have a remote ID")
             if lease.property_id != property_id:
-                raise ValueError(
+                raise SnapshotValidationError(
                     f"lease {lease.remote_id} belongs to another property"
                 )
             if not lease.unit_remote_id:
-                raise ValueError(f"lease {lease.remote_id} must have a unit ID")
+                raise SnapshotValidationError(
+                    f"lease {lease.remote_id} must have a unit ID"
+                )
         for resident in snapshot.residents:
             if not resident.remote_id:
-                raise ValueError("resident must have a remote ID")
+                raise SnapshotValidationError("resident must have a remote ID")
             if resident.property_id != property_id:
-                raise ValueError(
+                raise SnapshotValidationError(
                     f"resident {resident.remote_id} belongs to another property"
                 )
             if not resident.unit_remote_id:
-                raise ValueError(
+                raise SnapshotValidationError(
                     f"resident {resident.remote_id} must have a unit ID"
                 )
             if not resident.lease_remote_id:
-                raise ValueError(
+                raise SnapshotValidationError(
                     f"resident {resident.remote_id} must have a lease ID"
                 )
 
@@ -318,33 +356,49 @@ class SyncService:
         residents: list[Resident],
         today: date,
         run_id: str,
-    ) -> None:
+    ) -> int:
         """Processes move-ins for residents."""
+        count = 0
+
         for resident in residents:
             state = self._rentlive_client.get_resident_state(
                 property_id, resident.unit_remote_id, resident.remote_id
             )
+
             moved_in_residents = self._rentlive_client.list_moved_in(
                 property_id, resident.unit_remote_id
             )
-            can_move_in, reason = self.can_move_in(
+
+            eligible, reason = self.can_move_in(
                 resident, state, moved_in_residents, today
             )
-            if can_move_in:
-                self._rentlive_client.move_in(
-                    property_id, resident.unit_remote_id, resident.remote_id
-                )
-                self._record_change(
-                    run_id,
-                    property_id,
-                    resident,
-                    ChangeEventType.MOVED_IN,
-                    reason,
-                )
-            else:
-                # Log or handle the reason for not moving in
-                # TODO(kyleblevy): Implement logging or handling of the reason
-                pass
+
+            self._record_workflow_decision(
+                property_id,
+                resident,
+                ChangeEventType.MOVED_IN,
+                eligible,
+                reason,
+                run_id,
+            )
+
+            if not eligible:
+                continue
+
+            self._rentlive_client.move_in(
+                property_id, resident.unit_remote_id, resident.remote_id
+            )
+            count += 1
+
+            self._record_change(
+                run_id,
+                property_id,
+                resident,
+                ChangeEventType.MOVED_IN,
+                reason,
+            )
+
+        return count
 
     def _process_move_outs(
         self,
@@ -354,73 +408,96 @@ class SyncService:
         run_id: str,
     ) -> None:
         """Processes move-outs for residents."""
+        count = 0
+
         for resident in residents:
             state = self._rentlive_client.get_resident_state(
                 property_id, resident.unit_remote_id, resident.remote_id
             )
-            can_move_out, reason = self.can_move_out(resident, state, today)
-            if can_move_out:
-                self._rentlive_client.move_out(
-                    property_id, resident.unit_remote_id, resident.remote_id
-                )
-                self._record_change(
-                    run_id,
-                    property_id,
-                    resident,
-                    ChangeEventType.MOVED_OUT,
-                    reason,
-                )
-            else:
-                # Log or handle the reason for not moving out
-                # TODO(kyleblevy): Implement logging or handling of the reason
-                pass
 
-    def _record_workflow_decisions(
+            eligible, reason = self.can_move_out(resident, state, today)
+
+            self._record_workflow_decision(
+                property_id,
+                resident,
+                ChangeEventType.MOVED_OUT,
+                eligible,
+                reason,
+                run_id,
+            )
+
+            if not eligible:
+                continue
+
+            self._rentlive_client.move_out(
+                property_id, resident.unit_remote_id, resident.remote_id
+            )
+            count += 1
+
+            self._record_change(
+                run_id,
+                property_id,
+                resident,
+                ChangeEventType.MOVED_OUT,
+                reason,
+            )
+
+        return count
+
+    def _record_workflow_decision(
         self,
         property_id: str,
-        residents: list[Resident],
-        today: date,
+        resident: Resident,
+        action: ChangeEventType,
+        eligible: bool,
+        reason: str | None,
         run_id: str,
     ) -> None:
         """Store the latest move-in and move-out decisions for each resident.
 
         Decisions are current read-model state, not change-log events. Replacing
         an existing value keeps repeated synchronization runs idempotent.
-        Call this before executing workflows so the stored decision reflects
-        the state that led to the workflow choice.
         """
-        for resident in residents:
-            state = self._rentlive_client.get_resident_state(
-                property_id, resident.unit_remote_id, resident.remote_id
-            )
-            moved_in_residents = self._rentlive_client.list_moved_in(
-                property_id, resident.unit_remote_id
-            )
-            can_move_in, move_in_reason = self.can_move_in(
-                resident, state, moved_in_residents, today
-            )
-            can_move_out, move_out_reason = self.can_move_out(
-                resident, state, today
-            )
+        key = (
+            property_id,
+            resident.unit_remote_id,
+            resident.remote_id,
+            action,
+        )
 
-            identity = (
-                property_id,
+        self._workflow_decisions[key] = WorkflowDecision(
+            eligible=eligible,
+            reason=reason,
+            run_id=run_id,
+        )
+
+    def _resolve_resident_conflicts(
+        self, residents: list[Resident], issues: list[str]
+    ) -> list[Resident]:
+        """Deduplicate residents and flag conflicting records."""
+        grouped_residents: dict[
+            tuple[str, str, str], list[Resident]
+        ] = defaultdict(list)
+
+        resolved_residents: list[Resident] = []
+
+        for resident in residents:
+            key = (
+                resident.property_id,
                 resident.unit_remote_id,
                 resident.remote_id,
             )
+            grouped_residents[key].append(resident)
 
-            self._workflow_decisions[(*identity, "move_in")] = WorkflowDecision(
-                eligible=can_move_in,
-                reason=move_in_reason,
-                run_id=run_id,
-            )
-            self._workflow_decisions[(*identity, "move_out")] = (
-                WorkflowDecision(
-                    eligible=can_move_out,
-                    reason=move_out_reason,
-                    run_id=run_id,
-                )
-            )
+        for key, group in grouped_residents.items():
+            first = group[0]
+
+            if all(resident == first for resident in group):
+                resolved_residents.append(first)
+            else:
+                issues.append(f"Conflicting resident records for {key}")
+
+        return resolved_residents
 
     def get_workflow_decision(
         self,
@@ -455,6 +532,5 @@ class SyncService:
         self._change_log.add_entry(entry)
 
     def _finalize_run(self, sync_run: SyncRun) -> None:
-        """Finalizes the synchronization run."""
-        # TODO(kyleblevy): Implement finalization of the sync run
-        pass
+        """Store the completed synchronization run."""
+        self._sync_runs.append(sync_run)
