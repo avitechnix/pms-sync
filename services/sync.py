@@ -128,7 +128,7 @@ class SyncService:
             generated_at=snapshot.generated_at,
             ran_at=datetime.now(timezone.utc),
             units_upserted=len(snapshot.units),
-            residents_upserted=len(snapshot.residents),
+            residents_upserted=len(filtered_residents),
             move_ins=count_move_ins,
             move_outs=count_move_outs,
             skipped=len(resolved_residents) - len(filtered_residents),
@@ -409,6 +409,7 @@ class SyncService:
         leases: list[Lease],
         residents: list[Resident],
         run_id: str,
+        issues: list[str],
     ) -> None:
         """Store application-owned lease and lease-membership read data.
 
@@ -441,7 +442,11 @@ class SyncService:
                 )
             self._leases[(property_id, lease.remote_id)] = lease
 
-        for resident in residents:
+        resolved_memberships = self._resolve_membership_conflicts(
+            residents, issues
+        )
+
+        for resident in resolved_memberships:
             membership_key = (
                 property_id,
                 resident.lease_remote_id,
@@ -503,6 +508,36 @@ class SyncService:
                     ),
                 )
                 del self._lease_memberships[membership_key]
+
+    def _resolve_membership_conflicts(
+        self,
+        residents: list[Resident],
+        issues: list[str],
+    ) -> list[Resident]:
+        """Deduplicate identical lease memberships and flag conflicting records."""
+        grouped_memberships: dict[tuple[str, str, str], list[Resident]] = (
+            defaultdict(list)
+        )
+
+        resolved_memberships: list[Resident] = []
+
+        for resident in residents:
+            key = (
+                resident.property_id,
+                resident.lease_remote_id,
+                resident.remote_id,
+            )
+            grouped_memberships[key].append(resident)
+
+        for key, group in grouped_memberships.items():
+            first = group[0]
+
+            if all(resident == first for resident in group):
+                resolved_memberships.append(first)
+            else:
+                issues.append(f"Conflicting lease membership records for {key}")
+
+        return resolved_memberships
 
     def _describe_membership(
         self,
