@@ -1148,6 +1148,22 @@ def test_flagged_resident_issue_populates_unit_and_resident():
     assert entry.event_type == ChangeEventType.FLAGGED
 
 
+def test_flagged_resident_issue_matches_case_insensitively():
+    change_log = ChangeLog()
+    service = SyncService(
+        change_log,
+        cast(Any, None),
+        cast(Any, None),
+    )
+    issue = "resident R1 on unit U1 is still moved in"
+
+    service._record_flagged_issues("P1", [issue], "run-1")
+
+    entry = change_log.get_entries()[0]
+    assert entry.unit_remote_id == "U1"
+    assert entry.resident_remote_id == "R1"
+
+
 def test_flagged_unit_issue_populates_unit_only():
     change_log = ChangeLog()
     service = SyncService(

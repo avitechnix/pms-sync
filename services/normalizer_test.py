@@ -187,7 +187,10 @@ def test_normalize_rejects_and_flags_conflicting_duplicate_units():
     )
 
     assert result.units == []
-    assert issues == ["Conflicting unit records for 5001"]
+    assert issues == [
+        "Conflicting unit records for 5001",
+        "Lease 9001 references unknown unit 5001",
+    ]
 
 
 def test_normalize_selects_interval_by_id_not_position():
@@ -386,8 +389,10 @@ def test_normalize_reports_invalid_unit_status_type():
     result, issues = normalize_with_issues(value)
 
     assert result.units == []
-    assert len(issues) == 1
-    assert "unitStatus" in issues[0]
+    assert issues == [
+        "Skipping units[0]: units[0].unitStatus must be a string or null",
+        "Lease 9001 references unknown unit 5001",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -416,8 +421,10 @@ def test_normalize_reports_missing_unit_id():
     result, issues = normalize_with_issues(value)
 
     assert result.units == []
-    assert len(issues) == 1
-    assert "units[0].id" in issues[0]
+    assert issues == [
+        "units[0].id is required",
+        "Lease 9001 references unknown unit 5001",
+    ]
 
 
 @pytest.mark.parametrize(

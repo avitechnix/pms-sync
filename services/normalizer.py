@@ -58,6 +58,22 @@ def normalize(
     leases = _normalize_leases(
         resolved_leases, property_id, normalization_issues
     )
+
+    valid_unit_ids = {unit.remote_id for unit in units}
+    valid_leases: list[Lease] = []
+
+    for lease in leases:
+        if lease.unit_remote_id not in valid_unit_ids:
+            normalization_issues.append(
+                f"Lease {lease.remote_id} references "
+                f"unknown unit {lease.unit_remote_id}"
+            )
+            continue
+
+        valid_leases.append(lease)
+
+    leases = valid_leases
+
     residents = _normalize_residents(
         resolved_leases,
         property_id,

@@ -646,6 +646,7 @@ class SyncService:
         resident_unit = re.search(
             r"Resident (\S+) on unit (\S+)",
             issue,
+            re.IGNORECASE,
         )
         if resident_unit:
             return resident_unit.group(2), resident_unit.group(1)
