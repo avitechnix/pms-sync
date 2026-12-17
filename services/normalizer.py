@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import date, datetime
 from typing import Any
 
@@ -50,11 +51,14 @@ def normalize(
     units = _normalize_units(
         raw_snapshot.get("units", []), property_id, normalization_issues
     )
+    resolved_leases = _resolve_lease_conflicts(
+        raw_snapshot.get("leases", []), normalization_issues
+    )
     leases = _normalize_leases(
-        raw_snapshot.get("leases", []), property_id, normalization_issues
+        resolved_leases, property_id, normalization_issues
     )
     residents = _normalize_residents(
-        raw_snapshot.get("leases", []),
+        resolved_leases,
         property_id,
         leases,
         normalization_issues,
@@ -143,6 +147,40 @@ def _normalize_leases(
     return leases
 
 
+def _resolve_lease_conflicts(
+    raw_leases: Any,
+    normalization_issues: list[str],
+) -> list[dict]:
+    """Deduplicate identical leases and flag conflicting records.
+
+    Conflicting leases are excluded to prevent inconsistent
+    resident associations and repeated lease change events.
+    """
+    grouped_leases: dict[str, list[dict]] = defaultdict(list)
+    resolved_leases: list[dict] = []
+
+    for index, raw_lease in enumerate(_records(raw_leases, "leases")):
+        try:
+            lease = _mapping(raw_lease, f"leases[{index}]")
+            lease_id = _required_id(lease.get("id"), f"leases[{index}].id")
+            grouped_leases[lease_id].append(lease)
+
+        except NormalizationError as exc:
+            normalization_issues.append(str(exc))
+
+    for lease_id, group in grouped_leases.items():
+        first = group[0]
+
+        if all(lease == first for lease in group):
+            resolved_leases.append(first)
+        else:
+            normalization_issues.append(
+                f"Conflicting lease records for {lease_id}"
+            )
+
+    return resolved_leases
+
+
 def _normalize_residents(
     raw_leases: Any,
     property_id: str,
@@ -163,8 +201,7 @@ def _normalize_residents(
 
         lease_id_value = lease.get("id")
         if lease_id_value is None or (
-            isinstance(lease_id_value, str)
-            and not lease_id_value.strip()
+            isinstance(lease_id_value, str) and not lease_id_value.strip()
         ):
             continue
         lease_id = str(lease_id_value)

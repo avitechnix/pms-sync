@@ -181,6 +181,30 @@ def test_normalize_selects_interval_by_id_not_position():
     assert normalized_lease.end_date == date(2027, 10, 17)
 
 
+def test_normalize_accepts_one_identical_duplicate_lease():
+    duplicate = lease()
+    result, issues = normalize_with_issues(
+        snapshot(leases=[lease(), duplicate])
+    )
+
+    assert issues == []
+    assert len(result.leases) == 1
+    assert result.leases[0].remote_id == "9001"
+    assert len(result.residents) == 1
+    assert result.residents[0].lease_remote_id == "9001"
+
+
+def test_normalize_rejects_and_flags_conflicting_duplicate_leases():
+    conflicting = lease(unitId=5002)
+    result, issues = normalize_with_issues(
+        snapshot(leases=[lease(), conflicting])
+    )
+
+    assert result.leases == []
+    assert result.residents == []
+    assert issues == ["Conflicting lease records for 9001"]
+
+
 def test_normalize_customer_status_overrides_lease_status():
     result, issues = normalize_with_issues(
         snapshot(
