@@ -275,6 +275,164 @@ def test_resolve_resident_conflicts_reports_and_removes_conflicts():
     ]
 
 
+def test_filter_lease_reassignments_keeps_same_lease():
+    service, _, _, rentlive_client = mock_sync_service()
+    current = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    rentlive_client.get_resident.return_value = current
+    issues: list[str] = []
+
+    filtered = service._filter_lease_reassignments(
+        "P1", [current], issues
+    )
+
+    assert filtered == [current]
+    assert issues == []
+    rentlive_client.get_resident_state.assert_not_called()
+
+
+def test_filter_lease_reassignments_keeps_new_resident():
+    service, _, _, rentlive_client = mock_sync_service()
+    current = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    rentlive_client.get_resident.return_value = None
+    issues: list[str] = []
+
+    filtered = service._filter_lease_reassignments(
+        "P1", [current], issues
+    )
+
+    assert filtered == [current]
+    assert issues == []
+    rentlive_client.get_resident_state.assert_not_called()
+
+
+def test_filter_lease_reassignments_keeps_reassignment_when_not_moved_in():
+    service, _, _, rentlive_client = mock_sync_service()
+    existing = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    reassigned = replace(existing, lease_remote_id="L2")
+    rentlive_client.get_resident.return_value = existing
+    rentlive_client.get_resident_state.return_value = ResidentState(
+        moved_in=False
+    )
+    issues: list[str] = []
+
+    filtered = service._filter_lease_reassignments(
+        "P1", [reassigned], issues
+    )
+
+    assert filtered == [reassigned]
+    assert issues == []
+
+
+def test_filter_lease_reassignments_filters_moved_in_reassignment():
+    service, _, _, rentlive_client = mock_sync_service()
+    existing = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    reassigned = replace(existing, lease_remote_id="L2")
+    rentlive_client.get_resident.return_value = existing
+    rentlive_client.get_resident_state.return_value = ResidentState(
+        moved_in=True
+    )
+    issues: list[str] = []
+
+    filtered = service._filter_lease_reassignments(
+        "P1", [reassigned], issues
+    )
+
+    assert filtered == []
+    assert issues == [
+        "Resident R1 on unit U1 is still moved in under lease L1, "
+        "but is now associated with lease L2"
+    ]
+
+
+def test_filter_lease_reassignments_keeps_valid_and_filters_invalid():
+    service, _, _, rentlive_client = mock_sync_service()
+    valid = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    reassigned = replace(valid, remote_id="R2", lease_remote_id="L2")
+    rentlive_client.get_resident.side_effect = [valid, valid]
+    rentlive_client.get_resident_state.return_value = ResidentState(
+        moved_in=True
+    )
+    issues: list[str] = []
+
+    filtered = service._filter_lease_reassignments(
+        "P1", [valid, reassigned], issues
+    )
+
+    assert filtered == [valid]
+    assert len(issues) == 1
+    assert "R2" in issues[0]
+    assert "L2" in issues[0]
+
+
+def test_filter_lease_reassignments_propagates_state_error():
+    service, _, _, rentlive_client = mock_sync_service()
+    existing = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    reassigned = replace(existing, lease_remote_id="L2")
+    rentlive_client.get_resident.return_value = existing
+    rentlive_client.get_resident_state.side_effect = RuntimeError(
+        "state unavailable"
+    )
+    issues: list[str] = []
+
+    with pytest.raises(RuntimeError, match="state unavailable"):
+        service._filter_lease_reassignments(
+            "P1", [reassigned], issues
+        )
+
+    assert issues == []
+
+
+def test_filter_lease_reassignments_propagates_lookup_error():
+    service, _, _, rentlive_client = mock_sync_service()
+    current = resident(
+        status=LeaseStatus.CURRENT,
+        move_out_date=None,
+        remote_id="R1",
+        lease_remote_id="L1",
+    )
+    rentlive_client.get_resident.side_effect = RuntimeError(
+        "resident lookup unavailable"
+    )
+    issues: list[str] = []
+
+    with pytest.raises(RuntimeError, match="resident lookup unavailable"):
+        service._filter_lease_reassignments(
+            "P1", [current], issues
+        )
+
+    assert issues == []
+
+
 def test_run_validates_and_orchestrates_a_happy_snapshot():
     service, change_log, lakeside_client, rentlive_client = (
         mock_sync_service()

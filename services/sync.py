@@ -77,6 +77,12 @@ class SyncService:
         filtered_residents = self._filter_old_past_residents(
             resolved_residents, self._property_today(snapshot)
         )
+        filtered_residents = self._filter_lease_reassignments(
+            snapshot.property.remote_id,
+            filtered_residents,
+            normalization_issues,
+        )
+
         self._upsert_residents(
             snapshot.property.remote_id, filtered_residents, run_id
         )
@@ -738,6 +744,63 @@ class SyncService:
                 issues.append(f"Conflicting resident records for {key}")
 
         return resolved_residents
+
+    def _filter_lease_reassignments(
+        self,
+        property_id: str,
+        residents: list[Resident],
+        issues: list[str],
+    ) -> list[Resident]:
+        """Filter and flag unexpected lease reassignments.
+
+        If a currently moved-in resident is associated with a different
+        lease in a new snapshot, preserve their existing RentLive record
+        and flag the discrepancy for review.
+
+        This prevents potentially incorrect Lakeside data from altering
+        occupancy and allowing unintended move-ins.
+
+        Args:
+            property_id: The property's remote ID.
+            residents: Residents to evaluate.
+            issues: List to which detected conflicts are appended.
+
+        Returns:
+            Residents without conflicting lease reassignments.
+        """
+
+        filtered_residents: list[Resident] = []
+
+        for resident in residents:
+            existing = self._rentlive_client.get_resident(
+                property_id,
+                resident.unit_remote_id,
+                resident.remote_id,
+            )
+
+            if (
+                existing is not None
+                and existing.lease_remote_id != resident.lease_remote_id
+            ):
+                state = self._rentlive_client.get_resident_state(
+                    property_id,
+                    resident.unit_remote_id,
+                    resident.remote_id,
+                )
+
+                if state.moved_in:
+                    issues.append(
+                        f"Resident {resident.remote_id} on unit "
+                        f"{resident.unit_remote_id} is still moved in "
+                        f"under lease {existing.lease_remote_id}, "
+                        f"but is now associated with lease "
+                        f"{resident.lease_remote_id}"
+                    )
+                    continue
+
+            filtered_residents.append(resident)
+
+        return filtered_residents
 
     def get_workflow_decision(
         self,
