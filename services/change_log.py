@@ -37,6 +37,21 @@ def describe_changes(
     return ", ".join(descriptions)
 
 
+def describe_record(
+    title: str,
+    record: models.Unit | models.Resident | models.Lease,
+) -> str:
+    """Capture a human-readable description of a domain record."""
+    lines = [title]
+
+    for field in fields(record):
+        label = field.name.replace("_", " ").title()
+        value = getattr(record, field.name)
+        lines.append(f"{label}: {_display_value(value)}")
+
+    return "\n".join(lines)
+
+
 def _display_value(value: object) -> str:
     """Format domain values for display in the change log."""
     if isinstance(value, enum.Enum):

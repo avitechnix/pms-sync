@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from unittest.mock import Mock, call, patch
 
@@ -64,33 +65,10 @@ def test_main_prints_changes_and_issue_count(capsys):
     sync_service_class.return_value.run.assert_called_once_with("data.json")
 
 
-def test_change_log_creation_entries_include_resident_and_unit_details():
-    unit = Unit(
-        "U1",
-        "P1",
-        "101",
-        "A",
-        "1x1",
-        "O1",
-        UnitStatus.OCCUPIED,
-    )
-    resident = Resident(
-        remote_id="R1",
-        property_id="P1",
-        unit_remote_id="U1",
-        lease_remote_id="L1",
-        effective_status=LeaseStatus.CURRENT,
-        move_in_date=date(2026, 12, 16),
-        move_out_date=None,
-        first_name="Alice",
-        last_name="Nguyen",
-        email="alice@example.com",
-        phone="555-0100",
-        customer_type=CustomerType.PRIMARY,
-    )
+def test_change_log_preserves_creation_details_without_rereading_rentlive():
     state = Mock()
-    state.rentlive_client.get_unit.return_value = unit
-    state.rentlive_client.get_resident.return_value = resident
+    resident_description = "Resident created\nFirst Name: Alice"
+    unit_description = "Unit 101 created\nStatus: Occupied"
     state.sync_service.get_property.return_value = Property("P1", "Test", "UTC")
     state.change_log_client.get_entries.return_value = [
         ChangeLogEntry(
@@ -100,7 +78,7 @@ def test_change_log_creation_entries_include_resident_and_unit_details():
             event_type=ChangeEventType.RESIDENT_CREATED,
             unit_remote_id="U1",
             resident_remote_id="R1",
-            description="Resident created",
+            description=resident_description,
         ),
         ChangeLogEntry(
             run_id="run-1",
@@ -108,7 +86,7 @@ def test_change_log_creation_entries_include_resident_and_unit_details():
             recorded_at=datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc),
             event_type=ChangeEventType.UNIT_CREATED,
             unit_remote_id="U1",
-            description="Unit 101 created",
+            description=unit_description,
         ),
     ]
 
@@ -117,41 +95,10 @@ def test_change_log_creation_entries_include_resident_and_unit_details():
 
     assert response.status_code == 200
     resident_change, unit_change = response.get_json()["changes"]
-    assert resident_change["description"] == (
-        "Resident created\n"
-        "Resident details\n"
-        "Property Id: P1\n"
-        "Unit Remote Id: U1\n"
-        "Remote Id: R1\n"
-        "Lease Remote Id: L1\n"
-        "Effective Status: Current\n"
-        "Move In Date: 2026-12-16\n"
-        "Move Out Date: None\n"
-        "First Name: Alice\n"
-        "Last Name: Nguyen\n"
-        "Email: alice@example.com\n"
-        "Phone: 555-0100\n"
-        "Customer Type: Primary\n"
-        "Unit details\n"
-        "Property Id: P1\n"
-        "Remote Id: U1\n"
-        "Number: 101\n"
-        "Building: A\n"
-        "Floorplan: 1x1\n"
-        "Raw Status: O1\n"
-        "Status: Occupied"
-    )
-    assert unit_change["description"] == (
-        "Unit 101 created\n"
-        "Unit details\n"
-        "Property Id: P1\n"
-        "Remote Id: U1\n"
-        "Number: 101\n"
-        "Building: A\n"
-        "Floorplan: 1x1\n"
-        "Raw Status: O1\n"
-        "Status: Occupied"
-    )
+    assert resident_change["description"] == resident_description
+    assert unit_change["description"] == unit_description
+    state.rentlive_client.get_resident.assert_not_called()
+    state.rentlive_client.get_unit.assert_not_called()
 
 
 def test_main_reports_synchronization_errors(capsys):
@@ -273,7 +220,25 @@ def test_api_unit_detail_returns_unit_leases_and_change_log():
     )
 
 
-def test_api_unit_detail_explains_historical_unsynchronized_member():
+@pytest.mark.parametrize(
+    ("rentlive_fields", "expected_reason"),
+    [
+        (None, "Resident has not been synchronized to RentLive"),
+        (
+            {"lease_remote_id": "L2", "first_name": "Updated"},
+            "RentLive associates this resident with a different lease",
+        ),
+        (
+            {"first_name": "Updated"},
+            "RentLive contains a different version of this resident",
+        ),
+        ({}, None),
+    ],
+    ids=["missing", "different-lease", "different-version", "matching"],
+)
+def test_api_unit_detail_explains_lease_member_sync_status(
+    rentlive_fields, expected_reason
+):
     unit = Unit(
         "U1",
         "P1",
@@ -307,7 +272,11 @@ def test_api_unit_detail_explains_historical_unsynchronized_member():
     )
     state = Mock()
     state.rentlive_client.get_unit.return_value = unit
-    state.rentlive_client.get_resident.return_value = None
+    state.rentlive_client.get_resident.return_value = (
+        None
+        if rentlive_fields is None
+        else replace(historical, **rentlive_fields)
+    )
     state.rentlive_client.list_moved_in.return_value = []
     state.sync_service.get_property.return_value = Property("P1", "Test", "UTC")
     state.lease_store.get_leases.return_value = [lease]
@@ -320,10 +289,10 @@ def test_api_unit_detail_explains_historical_unsynchronized_member():
     assert response.status_code == 200
     member = response.get_json()["leases"][0]["residents"][0]
     assert member["remoteId"] == "R1"
-    assert member["synchronized"] is False
-    assert member["synchronizationReason"] == (
-        "Historical lease member was not upserted into RentLive"
-    )
+    assert member["firstName"] == "Historical"
+    assert member["leaseRemoteId"] == "L1"
+    assert member["synchronized"] is (expected_reason is None)
+    assert member["synchronizationReason"] == expected_reason
 
 
 def test_api_resident_detail_returns_workflow_rejection_reason():

@@ -209,71 +209,15 @@ def _serialize_change(
     entry: ChangeLogEntry,
     state: ApplicationState,
 ) -> dict:
-    description = entry.description or ""
-
-    if entry.event_type == ChangeEventType.UNIT_CREATED:
-        if entry.unit_remote_id is not None:
-            unit = state.rentlive_client.get_unit(
-                entry.property_id,
-                entry.unit_remote_id,
-            )
-            if unit is not None:
-                description = "\n".join(
-                    [
-                        description,
-                        _format_change_details(
-                            "Unit details",
-                            _unit_fields(unit),
-                        ),
-                    ]
-                )
-
-    if entry.event_type == ChangeEventType.RESIDENT_CREATED:
-        if (
-            entry.unit_remote_id is not None
-            and entry.resident_remote_id is not None
-        ):
-            resident = state.rentlive_client.get_resident(
-                entry.property_id,
-                entry.unit_remote_id,
-                entry.resident_remote_id,
-            )
-            if resident is not None:
-                description = "\n".join(
-                    [
-                        description,
-                        _format_change_details(
-                            "Resident details",
-                            _resident_fields(resident),
-                        ),
-                    ]
-                )
-
-        if entry.unit_remote_id is not None:
-            unit = state.rentlive_client.get_unit(
-                entry.property_id,
-                entry.unit_remote_id,
-            )
-            if unit is not None:
-                description = "\n".join(
-                    [
-                        description,
-                        _format_change_details(
-                            "Unit details",
-                            _unit_fields(unit),
-                        ),
-                    ]
-                )
-
     return {
-        "name": f"properties/{entry.property_id}/changes/{change_id}",
+        "name": (f"properties/{entry.property_id}/changes/{change_id}"),
         "run": f"runs/{entry.run_id}",
         "propertyId": entry.property_id,
         "recordedAt": _serialize_datetime(entry.recorded_at),
         "eventType": entry.event_type.value,
         "unitRemoteId": entry.unit_remote_id,
         "residentRemoteId": entry.resident_remote_id,
-        "description": description,
+        "description": entry.description or "",
     }
 
 
@@ -584,19 +528,23 @@ def api_units(property_id: str):
 def api_unit_detail(property_id: str, unit_id: str):
     state = _get_state()
     unit = state.rentlive_client.get_unit(property_id, unit_id)
+
     if unit is None:
         return _not_found("Unit")
 
     property_model = state.sync_service.get_property(property_id)
     leases = state.lease_store.get_leases(property_id, unit_id)
     moved_in = state.rentlive_client.list_moved_in(property_id, unit_id)
+
     moved_in_residents = []
+
     for moved_in_record in moved_in:
         resident = state.rentlive_client.get_resident(
             property_id,
             unit_id,
             moved_in_record.resident_remote_id,
         )
+
         if resident is not None:
             moved_in_residents.append(
                 {
@@ -606,8 +554,10 @@ def api_unit_detail(property_id: str, unit_id: str):
             )
 
     lease_data = []
+
     for lease in leases:
         lease_members = []
+
         for resident in state.lease_store.get_lease_memberships(
             property_id, lease.remote_id
         ):
@@ -616,20 +566,31 @@ def api_unit_detail(property_id: str, unit_id: str):
                 resident.unit_remote_id,
                 resident.remote_id,
             )
+
+            synchronized = rentlive_resident == resident
+
+            if rentlive_resident is None:
+                reason = "Resident has not been synchronized to RentLive"
+            elif rentlive_resident.lease_remote_id != resident.lease_remote_id:
+                reason = (
+                    "RentLive associates this resident with a "
+                    "different lease"
+                )
+            elif not synchronized:
+                reason = (
+                    "RentLive contains a different version of " "this resident"
+                )
+            else:
+                reason = None
+
             lease_members.append(
                 {
                     **_serialize_resident(resident),
-                    "synchronized": rentlive_resident is not None,
-                    "synchronizationReason": (
-                        None
-                        if rentlive_resident is not None
-                        else (
-                            "Historical lease member was not upserted "
-                            "into RentLive"
-                        )
-                    ),
+                    "synchronized": synchronized,
+                    "synchronizationReason": reason,
                 }
             )
+
         lease_data.append(
             {
                 **_serialize_lease(lease),
@@ -648,7 +609,9 @@ def api_unit_detail(property_id: str, unit_id: str):
             "changes": [
                 _serialize_change(change_id, entry, state)
                 for change_id, entry in _change_entries(
-                    state, property_id, unit_remote_id=unit_id
+                    state,
+                    property_id,
+                    unit_remote_id=unit_id,
                 )
             ],
         }

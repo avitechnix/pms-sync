@@ -2,8 +2,6 @@ from dataclasses import replace
 from datetime import date
 from unittest.mock import Mock
 
-import pytest
-
 from domain.models import (
     ChangeEventType,
     CustomerType,
@@ -64,6 +62,32 @@ def sync_service() -> tuple[RentLiveSync, Mock, Mock]:
     return RentLiveSync(client, change_recorder), client, change_recorder
 
 
+def test_upsert_units_captures_created_unit_details():
+    service, client, change_recorder = sync_service()
+    client.get_unit.return_value = None
+    created = unit()
+
+    service.upsert_units("P1", [created], "run-1")
+
+    client.upsert_units.assert_called_once_with("P1", [created])
+    change_recorder.record_change_entry.assert_called_once_with(
+        "run-1",
+        "P1",
+        ChangeEventType.UNIT_CREATED,
+        unit_remote_id="U1",
+        description=(
+            "Unit 101 created\n"
+            "Remote Id: U1\n"
+            "Property Id: P1\n"
+            "Number: 101\n"
+            "Building: A\n"
+            "Floorplan: 1x1\n"
+            "Raw Status: O1\n"
+            "Status: Occupied"
+        ),
+    )
+
+
 def test_upsert_units_records_status_and_raw_code_changes():
     service, client, change_recorder = sync_service()
     original = unit()
@@ -99,22 +123,35 @@ def test_upsert_units_records_only_changed_fields():
 def test_upsert_residents_records_created_and_updated_records():
     service, client, change_recorder = sync_service()
     original = resident()
+    created = replace(resident(remote_id="R2"), move_in_date=date(2026, 12, 16))
     changed = replace(original, email="updated@example.com")
     client.get_resident.side_effect = [None, original]
 
-    service.upsert_residents(
-        "P1", [resident(remote_id="R2"), changed], "run-1"
-    )
+    service.upsert_residents("P1", [created, changed], "run-1")
 
-    assert change_recorder.record_change_entry.call_count == 2
-    created = change_recorder.record_change_entry.call_args_list[0]
-    assert created.args[2] == ChangeEventType.RESIDENT_CREATED
-    updated = change_recorder.record_change_entry.call_args_list[1]
-    assert updated.args[2] == ChangeEventType.RESIDENT_UPDATED
-    assert updated.kwargs["description"] == (
-        "email: None -> updated@example.com"
+    client.upsert_residents.assert_called_once_with("P1", [created, changed])
+    creation, update = change_recorder.record_change_entry.call_args_list
+    assert creation.args == ("run-1", "P1", ChangeEventType.RESIDENT_CREATED)
+    assert creation.kwargs["unit_remote_id"] == "U1"
+    assert creation.kwargs["resident_remote_id"] == "R2"
+    assert creation.kwargs["description"] == (
+        "Resident created\n"
+        "Remote Id: R2\n"
+        "Property Id: P1\n"
+        "Unit Remote Id: U1\n"
+        "Lease Remote Id: L1\n"
+        "Effective Status: Current\n"
+        "Move In Date: 2026-12-16\n"
+        "Move Out Date: None\n"
+        "First Name: Test\n"
+        "Last Name: Resident\n"
+        "Email: None\n"
+        "Phone: None\n"
+        "Customer Type: Primary"
     )
-    client.upsert_residents.assert_called_once()
+    assert update.args == ("run-1", "P1", ChangeEventType.RESIDENT_UPDATED)
+    assert update.kwargs["resident_remote_id"] == "R1"
+    assert update.kwargs["description"] == "email: None -> updated@example.com"
 
 
 def test_resolve_resident_conflicts_deduplicates_and_flags():

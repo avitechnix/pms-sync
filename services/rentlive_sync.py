@@ -5,7 +5,11 @@ from collections import defaultdict
 from datetime import date, timedelta
 from domain import models
 from rentlive import in_memory
-from services.change_log import changed_fields, describe_changes
+from services.change_log import (
+    changed_fields,
+    describe_changes,
+    describe_record,
+)
 
 
 class RentLiveSync:
@@ -33,7 +37,9 @@ class RentLiveSync:
                     property_id,
                     models.ChangeEventType.UNIT_CREATED,
                     unit_remote_id=unit.remote_id,
-                    description=f"Unit {unit.number} created",
+                    description=describe_record(
+                        f"Unit {unit.number} created", unit
+                    ),
                 )
             elif existing != unit:
                 if existing.status != unit.status:
@@ -85,7 +91,9 @@ class RentLiveSync:
                     workflows.models.ChangeEventType.RESIDENT_CREATED,
                     unit_remote_id=resident.unit_remote_id,
                     resident_remote_id=resident.remote_id,
-                    description="Resident created",
+                    description=describe_record(
+                        "Resident created", resident
+                    ),
                 )
             elif existing != resident:
                 fields_changed = changed_fields(existing, resident)
