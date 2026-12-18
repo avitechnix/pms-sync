@@ -1,9 +1,10 @@
 from dataclasses import replace
 from domain.models import MovedInResident, Resident, ResidentState, Unit
 from rentlive.client import RentLiveClient, ResidentNotFoundError
+from rentlive.reader import RentLiveReader
 
 
-class InMemoryClient(RentLiveClient):
+class InMemoryClient(RentLiveClient, RentLiveReader):
     """Concrete implementation of RentLiveClient that stores data in memory."""
 
     def __init__(self):
@@ -23,9 +24,7 @@ class InMemoryClient(RentLiveClient):
             self._residents[key] = resident
             self._resident_states.setdefault(key, ResidentState())
 
-    def get_unit(
-        self, property_id: str, unit_remote_id: str
-    ) -> Unit | None:
+    def get_unit(self, property_id: str, unit_remote_id: str) -> Unit | None:
         return self._units.get((property_id, unit_remote_id))
 
     def list_units(self, property_id: str | None = None) -> list[Unit]:

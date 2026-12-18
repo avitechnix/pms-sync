@@ -1,7 +1,19 @@
 from datetime import datetime, timezone
 
-from domain.models import ChangeEventType, ChangeLogEntry
-from services.change_log import ChangeLog
+from domain.models import (
+    ChangeEventType,
+    ChangeLogEntry,
+    CustomerType,
+    LeaseStatus,
+    Property,
+    Resident,
+)
+from services.change_log import (
+    ChangeLog,
+    ChangeRecorder,
+    changed_fields,
+    describe_changes,
+)
 
 
 def entry(
@@ -93,3 +105,92 @@ def test_get_entries_returns_a_copy_and_cannot_mutate_log_storage():
     result.clear()
 
     assert change_log.get_entries() == [change]
+
+
+def test_changed_fields_and_describe_changes_report_only_differences():
+    original = Resident(
+        remote_id="R1",
+        property_id="P1",
+        unit_remote_id="U1",
+        lease_remote_id="L1",
+        effective_status=LeaseStatus.CURRENT,
+        move_in_date=None,
+        move_out_date=None,
+        first_name="Test",
+        last_name="Resident",
+        email=None,
+        phone=None,
+        customer_type=CustomerType.PRIMARY,
+    )
+    changed = Resident(
+        **{
+            **original.__dict__,
+            "email": "updated@example.com",
+        }
+    )
+
+    changes = changed_fields(original, changed)
+
+    assert changes == {"email": (None, "updated@example.com")}
+    assert describe_changes(changes) == (
+        "email: None -> updated@example.com"
+    )
+
+
+def test_change_recorder_records_workflow_change_with_context():
+    change_log = ChangeLog()
+    recorder = ChangeRecorder(change_log)
+    resident = Resident(
+        remote_id="R1",
+        property_id="P1",
+        unit_remote_id="U1",
+        lease_remote_id="L1",
+        effective_status=LeaseStatus.CURRENT,
+        move_in_date=None,
+        move_out_date=None,
+        first_name="Test",
+        last_name="Resident",
+        email=None,
+        phone=None,
+        customer_type=CustomerType.PRIMARY,
+    )
+
+    recorder.record_workflow_change(
+        "run-1",
+        Property("P1", "Test Property", "UTC"),
+        resident,
+        ChangeEventType.MOVED_IN,
+    )
+
+    change = change_log.get_entries()[0]
+    assert change.run_id == "run-1"
+    assert change.property_id == "P1"
+    assert change.unit_remote_id == "U1"
+    assert change.resident_remote_id == "R1"
+    assert change.event_type == ChangeEventType.MOVED_IN
+    assert change.description == (
+        "Resident: Test Resident\n"
+        "Property: Test Property\n"
+        "Unit: U1\n"
+        "Action: moved in"
+    )
+
+
+def test_change_recorder_records_only_new_flagged_issues():
+    change_log = ChangeLog()
+    recorder = ChangeRecorder(change_log)
+
+    recorder.record_flagged_issues(
+        "P1", ["bad record"], "run-1"
+    )
+    recorder.record_flagged_issues(
+        "P1", ["bad record"], "run-2"
+    )
+    recorder.record_flagged_issues(
+        "P1", ["bad record", "new issue"], "run-3"
+    )
+
+    entries = change_log.get_entries()
+    assert [item.run_id for item in entries] == ["run-3", "run-1"]
+    assert entries[0].description == "new issue"
+    assert entries[1].description == "bad record"

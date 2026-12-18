@@ -62,6 +62,102 @@ def test_main_prints_changes_and_issue_count(capsys):
     sync_service_class.return_value.run.assert_called_once_with("data.json")
 
 
+def test_change_log_creation_entries_include_resident_and_unit_details():
+    unit = Unit(
+        "U1",
+        "P1",
+        "101",
+        "A",
+        "1x1",
+        "O1",
+        UnitStatus.OCCUPIED,
+    )
+    resident = Resident(
+        remote_id="R1",
+        property_id="P1",
+        unit_remote_id="U1",
+        lease_remote_id="L1",
+        effective_status=LeaseStatus.CURRENT,
+        move_in_date=date(2026, 12, 16),
+        move_out_date=None,
+        first_name="Alice",
+        last_name="Nguyen",
+        email="alice@example.com",
+        phone="555-0100",
+        customer_type=CustomerType.PRIMARY,
+    )
+    state = Mock()
+    state.rentlive_client.get_unit.return_value = unit
+    state.rentlive_client.get_resident.return_value = resident
+    state.sync_service.get_property.return_value = Property(
+        "P1", "Test", "UTC"
+    )
+    state.change_log_client.get_entries.return_value = [
+        ChangeLogEntry(
+            run_id="run-1",
+            property_id="P1",
+            recorded_at=datetime(
+                2026, 12, 16, 12, 1, tzinfo=timezone.utc
+            ),
+            event_type=ChangeEventType.RESIDENT_CREATED,
+            unit_remote_id="U1",
+            resident_remote_id="R1",
+            description="Resident created",
+        ),
+        ChangeLogEntry(
+            run_id="run-1",
+            property_id="P1",
+            recorded_at=datetime(
+                2026, 12, 16, 12, 0, tzinfo=timezone.utc
+            ),
+            event_type=ChangeEventType.UNIT_CREATED,
+            unit_remote_id="U1",
+            description="Unit 101 created",
+        ),
+    ]
+
+    with patch.dict(app.extensions, {"sync_state": state}):
+        response = app.test_client().get("/api/change-log/P1")
+
+    assert response.status_code == 200
+    resident_change, unit_change = response.get_json()["change_log"]
+    assert resident_change["description"] == (
+        "Resident created\n"
+        "Resident details\n"
+        "Property Id: P1\n"
+        "Unit Remote Id: U1\n"
+        "Remote Id: R1\n"
+        "Lease Remote Id: L1\n"
+        "Effective Status: Current\n"
+        "Move In Date: 2026-12-16\n"
+        "Move Out Date: None\n"
+        "First Name: Alice\n"
+        "Last Name: Nguyen\n"
+        "Email: alice@example.com\n"
+        "Phone: 555-0100\n"
+        "Customer Type: Primary\n"
+        "Unit details\n"
+        "Property Id: P1\n"
+        "Remote Id: U1\n"
+        "Number: 101\n"
+        "Building: A\n"
+        "Floorplan: 1x1\n"
+        "Raw Status: O1\n"
+        "Status: Occupied"
+    )
+    assert unit_change["description"] == (
+        "Unit 101 created\n"
+        "Unit details\n"
+        "Property Id: P1\n"
+        "Remote Id: U1\n"
+        "Number: 101\n"
+        "Building: A\n"
+        "Floorplan: 1x1\n"
+        "Raw Status: O1\n"
+        "Status: Occupied"
+    )
+
+
 def test_main_reports_synchronization_errors(capsys):
     with patch("app.sync.SyncService") as sync_service_class:
         sync_service_class.return_value.run.side_effect = ValueError(
@@ -159,7 +255,7 @@ def test_api_unit_detail_returns_unit_leases_and_change_log():
     state.sync_service.get_property.return_value = Property(
         "P1", "Test", "UTC"
     )
-    state.sync_service.get_leases.return_value = []
+    state.lease_store.get_leases.return_value = []
     state.change_log_client.get_entries.return_value = [
         ChangeLogEntry(
             run_id="run-1",
@@ -224,8 +320,8 @@ def test_api_unit_detail_explains_historical_unsynchronized_member():
     state.sync_service.get_property.return_value = Property(
         "P1", "Test", "UTC"
     )
-    state.sync_service.get_leases.return_value = [lease]
-    state.sync_service.get_lease_memberships.return_value = [historical]
+    state.lease_store.get_leases.return_value = [lease]
+    state.lease_store.get_lease_memberships.return_value = [historical]
     state.change_log_client.get_entries.return_value = []
 
     with patch.dict(app.extensions, {"sync_state": state}):
@@ -261,7 +357,7 @@ def test_api_resident_detail_returns_workflow_rejection_reason():
     state.sync_service.get_property.return_value = Property(
         "P1", "Test", "UTC"
     )
-    state.sync_service.get_workflow_decision.side_effect = [
+    state.workflow_service.get_workflow_decision.side_effect = [
         WorkflowDecision(
             eligible=False,
             reason="Resident does not have a move-in date",

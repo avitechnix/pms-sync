@@ -19,6 +19,19 @@ from lakeside import file_client
 from rentlive import in_memory
 from rentlive.client import RentLiveError
 from services import change_log
+
+# Keep the reorganized service modules importable by their legacy names.
+sys.modules["change_log"] = change_log
+
+from services import workflows
+
+sys.modules["workflows"] = workflows
+
+from services import lease_store
+from services import rentlive_sync
+
+sys.modules["rentlive_sync"] = rentlive_sync
+
 from services import sync
 
 app = Flask(__name__)
@@ -30,6 +43,8 @@ class ApplicationState:
     lakeside_client: file_client.LakesideFileClient
     rentlive_client: in_memory.InMemoryClient
     sync_service: sync.SyncService
+    lease_store: lease_store.LeaseStore
+    workflow_service: workflows.WorkflowService
 
 
 def create_application_state() -> ApplicationState:
@@ -37,14 +52,30 @@ def create_application_state() -> ApplicationState:
     change_log_client = change_log.ChangeLog()
     lakeside_client = file_client.LakesideFileClient()
     rentlive_client = in_memory.InMemoryClient()
+    change_recorder = change_log.ChangeRecorder(change_log_client)
+    lease_store_service = lease_store.LeaseStore(
+        change_recorder, rentlive_client
+    )
+    rentlive_sync_service = rentlive_sync.RentLiveSync(
+        rentlive_client, change_recorder
+    )
+    workflow_service = workflows.WorkflowService(
+        rentlive_client, rentlive_client, change_recorder
+    )
     sync_service = sync.SyncService(
-        change_log_client, lakeside_client, rentlive_client
+        change_recorder,
+        lakeside_client,
+        lease_store_service,
+        rentlive_sync_service,
+        workflow_service,
     )
     return ApplicationState(
         change_log_client,
         lakeside_client,
         rentlive_client,
         sync_service,
+        lease_store_service,
+        workflow_service,
     )
 
 
@@ -105,9 +136,7 @@ def _serialize_resident(resident: Resident) -> dict:
         "lease_remote_id": resident.lease_remote_id,
         "effective_status": resident.effective_status.value,
         "move_in_date": (
-            resident.move_in_date.isoformat()
-            if resident.move_in_date
-            else None
+            resident.move_in_date.isoformat() if resident.move_in_date else None
         ),
         "move_out_date": (
             resident.move_out_date.isoformat()
@@ -135,7 +164,74 @@ def _serialize_lease(lease: Lease) -> dict:
     }
 
 
-def _serialize_change(entry: ChangeLogEntry) -> dict:
+def _format_change_details(title: str, details: dict) -> str:
+    lines = [title]
+    for name, value in details.items():
+        label = name.replace("_", " ").title()
+        lines.append(f"{label}: {value}")
+    return "\n".join(lines)
+
+
+def _serialize_change(
+    entry: ChangeLogEntry,
+    state: ApplicationState,
+) -> dict:
+    description = entry.description or ""
+
+    if entry.event_type == ChangeEventType.UNIT_CREATED:
+        if entry.unit_remote_id is not None:
+            unit = state.rentlive_client.get_unit(
+                entry.property_id,
+                entry.unit_remote_id,
+            )
+            if unit is not None:
+                description = "\n".join(
+                    [
+                        description,
+                        _format_change_details(
+                            "Unit details",
+                            _serialize_unit(unit),
+                        ),
+                    ]
+                )
+
+    if entry.event_type == ChangeEventType.RESIDENT_CREATED:
+        if (
+            entry.unit_remote_id is not None
+            and entry.resident_remote_id is not None
+        ):
+            resident = state.rentlive_client.get_resident(
+                entry.property_id,
+                entry.unit_remote_id,
+                entry.resident_remote_id,
+            )
+            if resident is not None:
+                description = "\n".join(
+                    [
+                        description,
+                        _format_change_details(
+                            "Resident details",
+                            _serialize_resident(resident),
+                        ),
+                    ]
+                )
+
+        if entry.unit_remote_id is not None:
+            unit = state.rentlive_client.get_unit(
+                entry.property_id,
+                entry.unit_remote_id,
+            )
+            if unit is not None:
+                description = "\n".join(
+                    [
+                        description,
+                        _format_change_details(
+                            "Unit details",
+                            _serialize_unit(unit),
+                        ),
+                    ]
+                )
+
     return {
         "run_id": entry.run_id,
         "property_id": entry.property_id,
@@ -143,7 +239,7 @@ def _serialize_change(entry: ChangeLogEntry) -> dict:
         "event_type": entry.event_type.value,
         "unit_remote_id": entry.unit_remote_id,
         "resident_remote_id": entry.resident_remote_id,
-        "description": entry.description,
+        "description": description,
     }
 
 
@@ -157,10 +253,7 @@ def _change_entries(
         entry
         for entry in state.change_log_client.get_entries()
         if entry.property_id == property_id
-        and (
-            unit_remote_id is None
-            or entry.unit_remote_id == unit_remote_id
-        )
+        and (unit_remote_id is None or entry.unit_remote_id == unit_remote_id)
         and (
             resident_remote_id is None
             or entry.resident_remote_id == resident_remote_id
@@ -187,9 +280,7 @@ def _resolve_snapshot_path(data_file: str) -> Path:
     try:
         requested.relative_to(candidate_directory)
     except ValueError as error:
-        raise ValueError(
-            "data file must be inside candidates/data"
-        ) from error
+        raise ValueError("data file must be inside candidates/data") from error
 
     if not requested.is_file():
         raise OSError(f"data file not found: {data_file}")
@@ -277,12 +368,19 @@ def api_runs():
         return jsonify(
             {
                 "run": _serialize_run(summary),
-                "changes": [_serialize_change(entry) for entry in changes],
+                "changes": [
+                    _serialize_change(entry, state) for entry in changes
+                ],
             }
         )
 
     return jsonify(
-        {"runs": [_serialize_run(run) for run in state.sync_service.get_sync_runs()]}
+        {
+            "runs": [
+                _serialize_run(run)
+                for run in state.sync_service.get_sync_runs()
+            ]
+        }
     )
 
 
@@ -320,7 +418,7 @@ def api_unit_detail(property_id: str, unit_id: str):
         return jsonify({"error": "unit not found"}), 404
 
     property_model = state.sync_service.get_property(property_id)
-    leases = state.sync_service.get_leases(property_id, unit_id)
+    leases = state.lease_store.get_leases(property_id, unit_id)
     moved_in = state.rentlive_client.list_moved_in(property_id, unit_id)
     moved_in_residents = []
     for moved_in_record in moved_in:
@@ -340,7 +438,7 @@ def api_unit_detail(property_id: str, unit_id: str):
     lease_data = []
     for lease in leases:
         lease_members = []
-        for resident in state.sync_service.get_lease_memberships(
+        for resident in state.lease_store.get_lease_memberships(
             property_id, lease.remote_id
         ):
             rentlive_resident = state.rentlive_client.get_resident(
@@ -372,15 +470,13 @@ def api_unit_detail(property_id: str, unit_id: str):
     return jsonify(
         {
             "property": (
-                _serialize_property(property_model)
-                if property_model
-                else None
+                _serialize_property(property_model) if property_model else None
             ),
             "unit": _serialize_unit(unit),
             "leases": lease_data,
             "moved_in": moved_in_residents,
             "change_log": [
-                _serialize_change(entry)
+                _serialize_change(entry, state)
                 for entry in _change_entries(
                     state, property_id, unit_remote_id=unit_id
                 )
@@ -406,13 +502,13 @@ def api_resident_detail(
     resident_state = state.rentlive_client.get_resident_state(
         property_id, unit_id, resident_id
     )
-    move_in_decision = state.sync_service.get_workflow_decision(
+    move_in_decision = state.workflow_service.get_workflow_decision(
         property_id,
         unit_id,
         resident_id,
         ChangeEventType.MOVED_IN,
     )
-    move_out_decision = state.sync_service.get_workflow_decision(
+    move_out_decision = state.workflow_service.get_workflow_decision(
         property_id,
         unit_id,
         resident_id,
@@ -431,9 +527,7 @@ def api_resident_detail(
     return jsonify(
         {
             "property": (
-                _serialize_property(property_model)
-                if property_model
-                else None
+                _serialize_property(property_model) if property_model else None
             ),
             "resident": _serialize_resident(resident),
             "moved_in": resident_state.moved_in,
@@ -443,7 +537,7 @@ def api_resident_detail(
                 "move_out": serialize_decision(move_out_decision),
             },
             "change_log": [
-                _serialize_change(entry)
+                _serialize_change(entry, state)
                 for entry in _change_entries(
                     state,
                     property_id,
@@ -465,7 +559,7 @@ def api_change_log(property_id: str):
         {
             "property": _serialize_property(property_model),
             "change_log": [
-                _serialize_change(entry)
+                _serialize_change(entry, state)
                 for entry in _change_entries(state, property_id)
             ],
         }
@@ -479,9 +573,7 @@ def run_synchronizations(
     """Run snapshots in order with shared synchronization state."""
     state = state or create_application_state()
 
-    summaries = [
-        state.sync_service.run(data_file) for data_file in data_files
-    ]
+    summaries = [state.sync_service.run(data_file) for data_file in data_files]
     entries = state.change_log_client.get_entries()
     return [
         (
