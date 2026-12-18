@@ -1,12 +1,14 @@
-import rentlive_sync
-import workflows
 from dataclasses import fields
 from datetime import datetime, timezone
 from domain import models
 from lakeside import client
-from services.change_log import ChangeRecorder
-from services import lease_store
-from services import normalizer
+from services import (
+    change_log,
+    lease_store,
+    normalizer,
+    rentlive_sync,
+    workflows,
+)
 from services.validation import property_today, validate_snapshot
 from uuid import uuid4
 
@@ -16,7 +18,7 @@ class SyncService:
 
     def __init__(
         self,
-        change_recorder: ChangeRecorder,
+        change_recorder: change_log.ChangeRecorder,
         lakeside_client: client.LakesideClient,
         lease_store_service: lease_store.LeaseStore,
         rentlive_sync_service: rentlive_sync.RentLiveSync,

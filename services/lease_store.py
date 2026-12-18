@@ -1,8 +1,7 @@
-import change_log
-
 from collections import defaultdict
 from domain import models
 from rentlive.reader import RentLiveReader
+from services import change_log
 from services.change_log import changed_fields, describe_changes
 
 

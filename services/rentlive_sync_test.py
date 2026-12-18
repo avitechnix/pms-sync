@@ -1,6 +1,8 @@
 from dataclasses import replace
 from datetime import date
-from unittest.mock import Mock
+from unittest.mock import Mock, call
+
+import pytest
 
 from domain.models import (
     ChangeEventType,
@@ -11,6 +13,7 @@ from domain.models import (
     Unit,
     UnitStatus,
 )
+from rentlive.client import RentLiveError
 from rentlive.in_memory import InMemoryClient
 from services.change_log import ChangeRecorder
 from services.rentlive_sync import RentLiveSync
@@ -120,16 +123,95 @@ def test_upsert_units_records_only_changed_fields():
     assert call.kwargs["description"] == "raw_status: O1 -> V1"
 
 
-def test_upsert_residents_records_created_and_updated_records():
+def test_unit_changes_are_recorded_in_order_after_batch_succeeds():
+    service, client, recorder = sync_service()
+    changed = replace(
+        unit(status=UnitStatus.VACANT, raw_status="V1"), building="B"
+    )
+    unchanged = unit(remote_id="U2")
+    units = [changed, unchanged, unit(remote_id="U3", raw_status="O2")]
+    client.get_unit.side_effect = [unit(), unchanged, unit(remote_id="U3")]
+
+    def upsert(property_id, batch):
+        recorder.record_change_entry.assert_not_called()
+
+    client.upsert_units.side_effect = upsert
+    service.upsert_units("P1", units, "run-1")
+
+    client.upsert_units.assert_called_once_with("P1", units)
+    assert recorder.record_change_entry.call_args_list == [
+        call(
+            "run-1",
+            "P1",
+            ChangeEventType.UNIT_STATUS_CHANGED,
+            unit_remote_id="U1",
+            description="Status changed: Occupied -> Vacant; raw code: O1 -> V1",
+        ),
+        call(
+            "run-1",
+            "P1",
+            ChangeEventType.UNIT_UPDATED,
+            unit_remote_id="U1",
+            description="building: A -> B",
+        ),
+        call(
+            "run-1",
+            "P1",
+            ChangeEventType.UNIT_UPDATED,
+            unit_remote_id="U3",
+            description="raw_status: O1 -> O2",
+        ),
+    ]
+
+
+def test_failed_unit_upsert_discards_all_pending_changes():
+    service, client, recorder = sync_service()
+    changed = replace(
+        unit(status=UnitStatus.VACANT, raw_status="V1"), building="B"
+    )
+    units = [unit(remote_id="U2"), changed]
+    client.get_unit.side_effect = [None, unit()]
+    client.upsert_units.side_effect = RentLiveError("unit batch failed")
+
+    with pytest.raises(RentLiveError, match="unit batch failed"):
+        service.upsert_units("P1", units, "run-1")
+
+    client.upsert_units.assert_called_once_with("P1", units)
+    recorder.record_change_entry.assert_not_called()
+
+
+def test_failed_resident_upsert_discards_all_pending_changes():
+    service, client, recorder = sync_service()
+    residents = [
+        resident(remote_id="R2"),
+        replace(resident(), first_name="New"),
+    ]
+    client.get_resident.side_effect = [None, resident()]
+    client.upsert_residents.side_effect = RentLiveError("resident batch failed")
+
+    with pytest.raises(RentLiveError, match="resident batch failed"):
+        service.upsert_residents("P1", residents, "run-1")
+
+    client.upsert_residents.assert_called_once_with("P1", residents)
+    recorder.record_change_entry.assert_not_called()
+
+
+def test_upsert_residents_records_created_and_updated_records_after_success():
     service, client, change_recorder = sync_service()
     original = resident()
     created = replace(resident(remote_id="R2"), move_in_date=date(2026, 12, 16))
     changed = replace(original, email="updated@example.com")
-    client.get_resident.side_effect = [None, original]
+    unchanged = resident(remote_id="R3")
+    residents = [created, unchanged, changed]
+    client.get_resident.side_effect = [None, unchanged, original]
 
-    service.upsert_residents("P1", [created, changed], "run-1")
+    def upsert(property_id, batch):
+        change_recorder.record_change_entry.assert_not_called()
 
-    client.upsert_residents.assert_called_once_with("P1", [created, changed])
+    client.upsert_residents.side_effect = upsert
+    service.upsert_residents("P1", residents, "run-1")
+
+    client.upsert_residents.assert_called_once_with("P1", residents)
     creation, update = change_recorder.record_change_entry.call_args_list
     assert creation.args == ("run-1", "P1", ChangeEventType.RESIDENT_CREATED)
     assert creation.kwargs["unit_remote_id"] == "U1"
@@ -150,6 +232,7 @@ def test_upsert_residents_records_created_and_updated_records():
         "Customer Type: Primary"
     )
     assert update.args == ("run-1", "P1", ChangeEventType.RESIDENT_UPDATED)
+    assert update.kwargs["unit_remote_id"] == "U1"
     assert update.kwargs["resident_remote_id"] == "R1"
     assert update.kwargs["description"] == "email: None -> updated@example.com"
 
@@ -182,9 +265,7 @@ def test_filter_old_past_residents_flags_moved_in_historical_resident():
     )
 
     assert filtered == []
-    assert issues == [
-        "Historical resident R1 on unit U1 is still moved in"
-    ]
+    assert issues == ["Historical resident R1 on unit U1 is still moved in"]
 
 
 def test_filter_lease_reassignments_filters_moved_in_reassignment():
@@ -195,9 +276,7 @@ def test_filter_lease_reassignments_filters_moved_in_reassignment():
     client.get_resident_state.return_value = ResidentState(moved_in=True)
     issues: list[str] = []
 
-    filtered = service._filter_lease_reassignments(
-        "P1", [reassigned], issues
-    )
+    filtered = service._filter_lease_reassignments("P1", [reassigned], issues)
 
     assert filtered == []
     assert issues == [

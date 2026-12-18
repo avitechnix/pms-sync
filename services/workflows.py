@@ -1,9 +1,9 @@
-import change_log
 from collections import defaultdict
 from domain import models
 from datetime import date, timedelta
 from rentlive import in_memory
 from rentlive import reader
+from services import change_log
 
 
 def can_move_in(

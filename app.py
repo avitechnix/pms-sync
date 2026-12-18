@@ -23,21 +23,14 @@ from domain.models import (
 from lakeside import file_client
 from rentlive import in_memory
 from rentlive.client import RentLiveError
-from services import change_log
 
-# Keep the reorganized service modules importable by their legacy names.
-sys.modules["change_log"] = change_log
-
-from services import workflows
-
-sys.modules["workflows"] = workflows
-
-from services import lease_store
-from services import rentlive_sync
-
-sys.modules["rentlive_sync"] = rentlive_sync
-
-from services import sync
+from services import (
+    change_log,
+    lease_store,
+    rentlive_sync,
+    sync,
+    workflows,
+)
 
 app = Flask(__name__)
 

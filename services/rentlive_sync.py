@@ -1,15 +1,24 @@
-import workflows
-
-from change_log import ChangeRecorder
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, timedelta
 from domain import models
 from rentlive import in_memory
+from services import change_log
 from services.change_log import (
     changed_fields,
     describe_changes,
     describe_record,
 )
+
+
+@dataclass(frozen=True)
+class PendingChange:
+    """A change that has not yet been committed to the change log."""
+
+    event_type: models.ChangeEventType
+    unit_remote_id: str
+    description: str
+    resident_remote_id: str | None = None
 
 
 class RentLiveSync:
@@ -18,58 +27,65 @@ class RentLiveSync:
     def __init__(
         self,
         rentlive_client: in_memory.InMemoryClient,
-        change_recorder: ChangeRecorder,
+        change_recorder: change_log.ChangeRecorder,
     ):
         self._rentlive_client: in_memory.InMemoryClient = rentlive_client
-        self._change_recorder: ChangeRecorder = change_recorder
+        self._change_recorder: change_log.ChangeRecorder = change_recorder
 
     def upsert_units(
-        self, property_id: str, units: list[models.Unit], run_id: str
+        self,
+        property_id: str,
+        units: list[models.Unit],
+        run_id: str,
     ) -> None:
-        """Upserts units to RentLive."""
+        """Upsert units and record changes after success."""
+        changes: list[PendingChange] = []
+
         for unit in units:
             existing = self._rentlive_client.get_unit(
                 property_id, unit.remote_id
             )
+
             if existing is None:
-                self._change_recorder.record_change_entry(
-                    run_id,
-                    property_id,
-                    models.ChangeEventType.UNIT_CREATED,
-                    unit_remote_id=unit.remote_id,
-                    description=describe_record(
-                        f"Unit {unit.number} created", unit
-                    ),
+                changes.append(
+                    PendingChange(
+                        models.ChangeEventType.UNIT_CREATED,
+                        unit.remote_id,
+                        describe_record(f"Unit {unit.number} created", unit),
+                    )
                 )
+
             elif existing != unit:
                 if existing.status != unit.status:
-                    self._change_recorder.record_change_entry(
-                        run_id,
-                        property_id,
-                        models.ChangeEventType.UNIT_STATUS_CHANGED,
-                        unit_remote_id=unit.remote_id,
-                        description=(
-                            "Status changed: "
-                            f"{existing.status.value} -> {unit.status.value}; "
-                            f"raw code: {existing.raw_status} -> "
-                            f"{unit.raw_status}"
-                        ),
+                    changes.append(
+                        PendingChange(
+                            models.ChangeEventType.UNIT_STATUS_CHANGED,
+                            unit.remote_id,
+                            (
+                                f"Status changed: {existing.status.value} -> "
+                                f"{unit.status.value}; raw code: "
+                                f"{existing.raw_status} -> {unit.raw_status}"
+                            ),
+                        )
                     )
 
                 fields_changed = changed_fields(existing, unit)
                 fields_changed.pop("status", None)
+
                 if existing.status != unit.status:
                     fields_changed.pop("raw_status", None)
+
                 if fields_changed:
-                    self._change_recorder.record_change_entry(
-                        run_id,
-                        property_id,
-                        models.ChangeEventType.UNIT_UPDATED,
-                        unit_remote_id=unit.remote_id,
-                        description=describe_changes(fields_changed),
+                    changes.append(
+                        PendingChange(
+                            models.ChangeEventType.UNIT_UPDATED,
+                            unit.remote_id,
+                            describe_changes(fields_changed),
+                        )
                     )
 
         self._rentlive_client.upsert_units(property_id, units)
+        self._record_pending_changes(property_id, run_id, changes)
 
     def upsert_residents(
         self,
@@ -77,36 +93,38 @@ class RentLiveSync:
         residents: list[models.Resident],
         run_id: str,
     ) -> None:
-        """Upserts residents to RentLive."""
+        """Upsert residents and record changes after success."""
+        changes: list[PendingChange] = []
+
         for resident in residents:
             existing = self._rentlive_client.get_resident(
                 property_id,
                 resident.unit_remote_id,
                 resident.remote_id,
             )
+
             if existing is None:
-                self._change_recorder.record_change_entry(
-                    run_id,
-                    property_id,
-                    workflows.models.ChangeEventType.RESIDENT_CREATED,
-                    unit_remote_id=resident.unit_remote_id,
-                    resident_remote_id=resident.remote_id,
-                    description=describe_record(
-                        "Resident created", resident
-                    ),
+                changes.append(
+                    PendingChange(
+                        models.ChangeEventType.RESIDENT_CREATED,
+                        resident.unit_remote_id,
+                        describe_record("Resident created", resident),
+                        resident.remote_id,
+                    )
                 )
+
             elif existing != resident:
-                fields_changed = changed_fields(existing, resident)
-                self._change_recorder.record_change_entry(
-                    run_id,
-                    property_id,
-                    models.ChangeEventType.RESIDENT_UPDATED,
-                    unit_remote_id=resident.unit_remote_id,
-                    resident_remote_id=resident.remote_id,
-                    description=describe_changes(fields_changed),
+                changes.append(
+                    PendingChange(
+                        models.ChangeEventType.RESIDENT_UPDATED,
+                        resident.unit_remote_id,
+                        describe_changes(changed_fields(existing, resident)),
+                        resident.remote_id,
+                    )
                 )
 
         self._rentlive_client.upsert_residents(property_id, residents)
+        self._record_pending_changes(property_id, run_id, changes)
 
     def prepare_residents(
         self,
@@ -245,3 +263,26 @@ class RentLiveSync:
             filtered_residents.append(resident)
 
         return filtered_residents
+
+    def _record_pending_changes(
+        self,
+        property_id: str,
+        run_id: str,
+        changes: list[PendingChange],
+    ) -> None:
+        """Record changes after the corresponding upsert succeeds."""
+        for change in changes:
+            kwargs = {
+                "unit_remote_id": change.unit_remote_id,
+                "description": change.description,
+            }
+
+            if change.resident_remote_id is not None:
+                kwargs["resident_remote_id"] = change.resident_remote_id
+
+            self._change_recorder.record_change_entry(
+                run_id,
+                property_id,
+                change.event_type,
+                **kwargs,
+            )
