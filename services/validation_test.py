@@ -42,9 +42,7 @@ def snapshot() -> NormalizedSnapshot:
                 UnitStatus.OCCUPIED,
             )
         ],
-        leases=[
-            Lease("L1", "P1", "U1", LeaseStatus.CURRENT, None, None)
-        ],
+        leases=[Lease("L1", "P1", "U1", LeaseStatus.CURRENT, None, None)],
         residents=[
             Resident(
                 remote_id="R1",
@@ -82,18 +80,14 @@ def test_validate_snapshot_accepts_valid_snapshot():
         (
             replace(
                 snapshot(),
-                property=Property(
-                    "P1", "Test Property", "Not/A_Timezone"
-                ),
+                property=Property("P1", "Test Property", "Not/A_Timezone"),
             ),
             "unknown property timezone",
         ),
         (
             replace(
                 snapshot(),
-                units=[
-                    replace(snapshot().units[0], property_id="P2")
-                ],
+                units=[replace(snapshot().units[0], property_id="P2")],
             ),
             "belongs to another property",
         ),
