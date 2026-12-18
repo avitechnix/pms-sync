@@ -49,6 +49,34 @@ Run buttons use the same in-memory application state as the pages. Keep the
 Flask process running while using the UI; restarting it clears synchronization
 state.
 
+## Use the HTTP API
+
+The versioned API replaces the previous `/api` routes. JSON fields use
+lower camel case. Fetch a resource by appending its `name` to `/v1/`.
+Get and create responses contain the resource directly.
+
+List snapshots with `GET /v1/snapshots`. To start a sync, send a snapshot
+name from that list in a JSON request to `POST /v1/runs`, for example
+`{"snapshot":"snapshots/day1"}`. The response includes the completed run
+and its changes. File paths are accepted only by the CLI.
+
+| GET collection | Contents |
+| --- | --- |
+| `/v1/runs` | Run summaries, newest first |
+| `/v1/properties` | Synchronized properties |
+| `/v1/properties/{property}/units` | Units for one property, or use `-` for all properties |
+| `/v1/properties/{property}/units/{unit}/residents` | Synchronized residents |
+| `/v1/properties/{property}/changes` | Changes, newest first |
+
+List responses contain an array named after the collection. Set `pageSize`
+to request up to 1000 items per page. The default is 50. Send each
+`nextPageToken` as `pageToken` on the same collection until the response
+omits it. Tokens expire when the process restarts.
+
+Errors include an HTTP code in `error.code`, a status such as
+`INVALID_ARGUMENT` in `error.status`, a readable `error.message`, and
+a machine-readable reason in `error.details[0].reason`.
+
 ## Run the tests
 
 From the repository root, run the complete test suite with:
